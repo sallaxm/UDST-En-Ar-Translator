@@ -1,7 +1,17 @@
 "use client";
 
-import { Noto_Kufi_Arabic } from "next/font/google";
-import { ChangeEvent, useEffect, useRef, useState } from "react";
+import {
+  ChangeEvent,
+  DragEvent,
+  KeyboardEvent,
+  ReactNode,
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+} from "react";
+import { SiteHeader } from "./components/SiteHeader";
+import { useUiLanguage, type UiLanguage } from "./components/useUiLanguage";
 
 type Keyword = {
   en: string;
@@ -15,126 +25,198 @@ type ResultData = {
   keywords: Keyword[];
 };
 
-type UiLanguage = "en" | "ar";
+type FileKind = "image" | "pdf" | "word" | "powerpoint";
 
-const IMAGE_UPLOAD_TARGET_MAX_BYTES = 4 * 1024 * 1024;
-const IMAGE_UPLOAD_MAX_DIMENSION = 2200;
-const IMAGE_UPLOAD_MIN_QUALITY = 0.55;
+type ErrorCode =
+  | "rate_limited"
+  | "not_configured"
+  | "too_large"
+  | "text_too_long"
+  | "unsupported_file"
+  | "legacy_office"
+  | "no_text"
+  | "timeout"
+  | "ai_busy"
+  | "ai_failed"
+  | "blocked"
+  | "bad_request"
+  | "network";
 
-const arabicUiFont = Noto_Kufi_Arabic({
-  subsets: ["arabic"],
-  weight: ["400", "500", "700"],
-  display: "swap",
-});
+const MAX_UPLOAD_BYTES = 4 * 1024 * 1024;
+const IMAGE_TARGET_BYTES = 3.5 * 1024 * 1024;
+const IMAGE_MAX_DIMENSION = 2400;
+const MAX_TEXT_CHARS = 30_000;
 
 const uiText = {
   en: {
-    appName: "Translator",
-    support: "English to Arabic support",
-    translatorNav: "Translator",
-    aboutNav: "About",
-    languageToggle: "العربية",
-    heading: "Lecture Translator",
-    subHeading: "Upload a photo, screenshot, or PDF — or paste text.",
-    inputTitle: "Input",
-    inputHint: "Camera, file, or text",
-    statusProcessing: "Processing",
-    statusReady: "Ready",
-    takePhoto: "Take Photo",
-    uploadFile: "Upload File",
-    clear: "Clear",
-    placeholder: "Paste lecture text here...",
-    chips: ["Phone photos", "Screenshots", "PDFs", "Word Docs", "PowerPoints"],
+    heading: "Understand your lectures in Arabic",
+    subHeading:
+      "Upload a photo, screenshot, PDF, Word or PowerPoint file — or paste text. You get a simple English explanation, an Arabic explanation, a full Arabic translation and the key terms.",
+    inputTitle: "Your lecture material",
+    takePhoto: "Take photo",
+    uploadFile: "Upload file",
+    dropHere: "Drop your file here",
+    dropHint: "Photos, PDF, Word (.docx) and PowerPoint (.pptx), up to 4 MB. You can also drop a file here",
+    placeholder: "Paste lecture text here",
+    translate: "Translate",
+    translating: "Translating…",
+    cancel: "Cancel",
+    remove: "Remove",
+    retry: "Try again",
+    shortcut: "Ctrl + Enter",
+    counter: (count: string, max: string) => `${count} / ${max} characters`,
+    preparingImage: "Preparing image…",
+    readingFile: "Reading your file and translating. This can take up to a minute",
+    readingText: "Translating your text",
     simpleTitle: "Simple English",
-    simpleHint: "Easier wording",
-    simpleEmpty: "Your simplified explanation will appear here.",
-    explanationTitle: "Arabic Explanation",
-    explanationHint: "شرح مبسط",
-    explanationEmpty: "سيظهر الشرح هنا.",
-    translationTitle: "Arabic Translation",
-    translationHint: "Direct translation",
-    translationEmpty: "ستظهر الترجمة هنا.",
-    keywordsTitle: "Keywords",
-    keywordsHint: "Key terms",
-    keywordsEmpty: "Keywords will appear here",
-    startHint: "Upload something or paste text to begin.",
-    fileTypeImage: "Image",
-    fileTypePdf: "PDF",
-    fileTypeWord: "Word",
-    fileTypePowerpoint: "PowerPoint",
+    simpleHint: "The main ideas in easier words",
+    simpleEmpty: "Your simplified explanation appears here",
+    explanationTitle: "Arabic explanation",
+    explanationHint: "The same ideas, explained in Arabic",
+    explanationEmpty: "The Arabic explanation appears here",
+    translationTitle: "Arabic translation",
+    translationHint: "A faithful translation of the whole text",
+    translationEmpty: "The full Arabic translation appears here",
+    keywordsTitle: "Key terms",
+    keywordsHint: "Terms to remember for the exam",
+    keywordsEmpty: "Key terms with their Arabic meaning appear here",
+    copy: "Copy",
+    copied: "Copied",
+    copyAll: "Copy all",
+    newTranslation: "New translation",
+    fileTypes: {
+      image: "Image",
+      pdf: "PDF document",
+      word: "Word document",
+      powerpoint: "PowerPoint presentation",
+    } satisfies Record<FileKind, string>,
+    errors: {
+      rate_limited: "Too many requests. Please wait a minute and try again.",
+      not_configured: "The translator is not configured right now. Please try again later.",
+      too_large: "This file is too large. The maximum size is 4 MB — try a smaller file or fewer pages.",
+      text_too_long: `The text is too long. Please paste at most ${MAX_TEXT_CHARS.toLocaleString("en-US")} characters at a time.`,
+      unsupported_file: "This file type is not supported. Use an image, PDF, Word (.docx) or PowerPoint (.pptx).",
+      legacy_office: "Old .doc and .ppt files are not supported. Save the file as .docx, .pptx or PDF and upload it again.",
+      no_text: "No readable text was found in this file. If it contains scanned pages, upload it as a PDF or photo.",
+      timeout: "The translation took too long. Try a shorter text or a smaller file.",
+      ai_busy: "The AI service is busy right now. Please try again in a minute.",
+      ai_failed: "Something went wrong while translating. Please try again.",
+      blocked: "This content could not be processed.",
+      bad_request: "Something went wrong with the request. Please try again.",
+      network: "Could not connect. Check your internet connection and try again.",
+    } satisfies Record<ErrorCode, string>,
   },
   ar: {
-    appName: "المترجم",
-    support: "دعم من الإنجليزية إلى العربية",
-    translatorNav: "المترجم",
-    aboutNav: "عن الموقع",
-    languageToggle: "English",
-    heading: "مترجم المحاضرات",
-    subHeading: "ارفع صورة أو لقطة شاشة أو ملف PDF — أو الصق النص مباشرة.",
-    inputTitle: "الإدخال",
-    inputHint: "الكاميرا أو ملف أو نص",
-    statusProcessing: "جارٍ المعالجة",
-    statusReady: "جاهز",
+    heading: "افهم محاضراتك باللغة العربية",
+    subHeading:
+      "ارفع صورة أو لقطة شاشة أو ملف PDF أو Word أو PowerPoint — أو الصق النص. ستحصل على شرح مبسط بالإنجليزية، وشرح بالعربية، وترجمة عربية كاملة، وأهم المصطلحات.",
+    inputTitle: "مادة المحاضرة",
     takePhoto: "التقاط صورة",
     uploadFile: "رفع ملف",
-    clear: "مسح",
-    placeholder: "الصق نص المحاضرة هنا...",
-    chips: ["صور الهاتف", "لقطات الشاشة", "ملفات PDF", "مستندات Word", "عروض PowerPoint"],
+    dropHere: "أفلت الملف هنا",
+    dropHint: "صور وملفات PDF و Word و PowerPoint بحجم حتى 4 ميغابايت. يمكنك أيضًا سحب الملف وإفلاته هنا",
+    placeholder: "الصق نص المحاضرة هنا",
+    translate: "ترجم",
+    translating: "جارٍ الترجمة…",
+    cancel: "إلغاء",
+    remove: "إزالة",
+    retry: "حاول مرة أخرى",
+    shortcut: "Ctrl + Enter",
+    counter: (count: string, max: string) => `${count} من ${max} حرف`,
+    preparingImage: "جارٍ تجهيز الصورة…",
+    readingFile: "جارٍ قراءة الملف وترجمته. قد يستغرق ذلك حتى دقيقة",
+    readingText: "جارٍ ترجمة النص",
     simpleTitle: "إنجليزية مبسطة",
-    simpleHint: "صياغة أسهل",
-    simpleEmpty: "سيظهر الشرح المبسط هنا.",
-    explanationTitle: "شرح بالعربية",
-    explanationHint: "شرح مبسط",
-    explanationEmpty: "سيظهر الشرح هنا.",
+    simpleHint: "الأفكار الرئيسية بكلمات أسهل",
+    simpleEmpty: "يظهر هنا شرح مبسط باللغة الإنجليزية",
+    explanationTitle: "الشرح بالعربية",
+    explanationHint: "الأفكار نفسها مشروحة بالعربية",
+    explanationEmpty: "يظهر الشرح بالعربية هنا",
     translationTitle: "الترجمة العربية",
-    translationHint: "ترجمة مباشرة",
-    translationEmpty: "ستظهر الترجمة هنا.",
-    keywordsTitle: "الكلمات المفتاحية",
-    keywordsHint: "مصطلحات أساسية",
-    keywordsEmpty: "ستظهر الكلمات المفتاحية هنا",
-    startHint: "ابدأ برفع ملف أو لصق نص.",
-    fileTypeImage: "صورة",
-    fileTypePdf: "PDF",
-    fileTypeWord: "Word",
-    fileTypePowerpoint: "PowerPoint",
+    translationHint: "ترجمة أمينة للنص كاملًا",
+    translationEmpty: "تظهر الترجمة العربية الكاملة هنا",
+    keywordsTitle: "المصطلحات الأساسية",
+    keywordsHint: "مصطلحات تحتاجها في الامتحان",
+    keywordsEmpty: "تظهر هنا المصطلحات الأساسية مع معناها بالعربية",
+    copy: "نسخ",
+    copied: "تم النسخ",
+    copyAll: "نسخ الكل",
+    newTranslation: "ترجمة جديدة",
+    fileTypes: {
+      image: "صورة",
+      pdf: "مستند PDF",
+      word: "مستند Word",
+      powerpoint: "عرض PowerPoint",
+    } satisfies Record<FileKind, string>,
+    errors: {
+      rate_limited: "طلبات كثيرة جدًا. يرجى الانتظار دقيقة ثم المحاولة مرة أخرى.",
+      not_configured: "المترجم غير متاح حاليًا. يرجى المحاولة لاحقًا.",
+      too_large: "حجم الملف كبير جدًا. الحد الأقصى 4 ميغابايت — جرّب ملفًا أصغر أو صفحات أقل.",
+      text_too_long: `النص طويل جدًا. يرجى لصق ${MAX_TEXT_CHARS.toLocaleString("en-US")} حرف كحد أقصى في كل مرة.`,
+      unsupported_file: "نوع الملف غير مدعوم. استخدم صورة أو ملف PDF أو Word أو PowerPoint.",
+      legacy_office: "صيغ Word و PowerPoint القديمة (doc و ppt) غير مدعومة. احفظ الملف بصيغة docx أو pptx أو PDF ثم ارفعه مرة أخرى.",
+      no_text: "لم يتم العثور على نص قابل للقراءة في هذا الملف. إذا كان يحتوي على صفحات ممسوحة ضوئيًا، فارفعه كملف PDF أو صورة.",
+      timeout: "استغرقت الترجمة وقتًا طويلًا. جرّب نصًا أقصر أو ملفًا أصغر.",
+      ai_busy: "خدمة الذكاء الاصطناعي مشغولة الآن. يرجى المحاولة بعد دقيقة.",
+      ai_failed: "حدث خطأ أثناء الترجمة. يرجى المحاولة مرة أخرى.",
+      blocked: "تعذّرت معالجة هذا المحتوى.",
+      bad_request: "حدث خطأ في الطلب. يرجى المحاولة مرة أخرى.",
+      network: "تعذّر الاتصال. تحقق من اتصالك بالإنترنت ثم حاول مرة أخرى.",
+    } satisfies Record<ErrorCode, string>,
   },
 } as const;
 
-async function parseApiResponse<T>(res: Response): Promise<T> {
+class ClientError extends Error {
+  code: ErrorCode;
+
+  constructor(code: ErrorCode, message: string = code) {
+    super(message);
+    this.code = code;
+  }
+}
+
+/* ------------------------------ helpers ------------------------------ */
+
+function detectFileKind(file: File): FileKind | "legacy" | null {
+  const name = file.name.toLowerCase();
+  const type = file.type.toLowerCase();
+
+  if (type.startsWith("image/") || /\.(png|jpe?g|webp|heic|heif)$/.test(name)) return "image";
+  if (type === "application/pdf" || name.endsWith(".pdf")) return "pdf";
+  if (type.includes("wordprocessingml") || name.endsWith(".docx")) return "word";
+  if (type.includes("presentationml") || name.endsWith(".pptx")) return "powerpoint";
+  if (name.endsWith(".doc") || name.endsWith(".ppt")) return "legacy";
+  return null;
+}
+
+function formatBytes(bytes: number) {
+  if (bytes < 1024 * 1024) return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+async function readApiResponse(res: Response): Promise<ResultData> {
   const contentType = res.headers.get("content-type") || "";
 
   if (contentType.includes("application/json")) {
-    const data = (await res.json()) as T & { error?: string };
+    const data = (await res.json()) as Partial<ResultData> & { error?: string; code?: ErrorCode };
 
     if (!res.ok) {
-      throw new Error(data.error || "Request failed.");
+      const code = data.code && data.code in uiText.en.errors ? data.code : "ai_failed";
+      throw new ClientError(code, data.error);
     }
 
-    return data;
+    return {
+      simple: typeof data.simple === "string" ? data.simple : "",
+      arabicExplanation: typeof data.arabicExplanation === "string" ? data.arabicExplanation : "",
+      arabicTranslation: typeof data.arabicTranslation === "string" ? data.arabicTranslation : "",
+      keywords: Array.isArray(data.keywords) ? data.keywords : [],
+    };
   }
 
-  const bodyText = (await res.text()).trim();
-
-  if (res.status === 413) {
-    throw new Error("The uploaded file is too large. Please try a smaller PDF.");
-  }
-
-  if (res.status === 429) {
-    throw new Error("Too many requests. Please wait a moment and try again.");
-  }
-
-  throw new Error(
-    bodyText
-      ? `Server error (${res.status}). Please try again. ${bodyText.slice(0, 120)}`
-      : `Server error (${res.status}). Please try again.`
-  );
-}
-
-async function callExplainApi(formData: FormData): Promise<Response> {
-  return fetch("api/explain", {
-    method: "POST",
-    body: formData,
-  });
+  if (res.status === 413) throw new ClientError("too_large");
+  if (res.status === 429) throw new ClientError("rate_limited");
+  if (res.status === 504) throw new ClientError("timeout");
+  throw new ClientError("ai_failed", `Server error (${res.status})`);
 }
 
 function loadImageElement(file: File): Promise<HTMLImageElement> {
@@ -149,66 +231,258 @@ function loadImageElement(file: File): Promise<HTMLImageElement> {
 
     image.onerror = () => {
       URL.revokeObjectURL(objectUrl);
-      reject(new Error("Could not read uploaded image."));
+      reject(new Error("Could not read image."));
     };
 
     image.src = objectUrl;
   });
 }
 
-function canvasToBlob(canvas: HTMLCanvasElement, type: string, quality: number): Promise<Blob> {
-  return new Promise((resolve, reject) => {
-    canvas.toBlob(
-      (blob) => {
-        if (!blob) {
-          reject(new Error("Could not compress uploaded image."));
-          return;
-        }
-        resolve(blob);
-      },
-      type,
-      quality
-    );
-  });
+function canvasToBlob(canvas: HTMLCanvasElement, quality: number): Promise<Blob | null> {
+  return new Promise((resolve) => canvas.toBlob(resolve, "image/jpeg", quality));
 }
 
+/** Shrinks large phone photos so they fit under the upload limit. */
 async function prepareImageForUpload(file: File): Promise<File> {
-  if (file.size <= IMAGE_UPLOAD_TARGET_MAX_BYTES) {
-    return file;
-  }
+  if (file.size <= IMAGE_TARGET_BYTES) return file;
 
   const image = await loadImageElement(file);
-
-  const downscaleRatio = Math.min(
-    1,
-    IMAGE_UPLOAD_MAX_DIMENSION / Math.max(image.width, image.height)
-  );
+  const ratio = Math.min(1, IMAGE_MAX_DIMENSION / Math.max(image.width, image.height));
 
   const canvas = document.createElement("canvas");
-  canvas.width = Math.max(1, Math.round(image.width * downscaleRatio));
-  canvas.height = Math.max(1, Math.round(image.height * downscaleRatio));
+  canvas.width = Math.max(1, Math.round(image.width * ratio));
+  canvas.height = Math.max(1, Math.round(image.height * ratio));
 
   const context = canvas.getContext("2d");
-  if (!context) {
-    return file;
-  }
+  if (!context) return file;
 
+  // JPEG has no transparency, so paint a white page behind screenshots with alpha.
+  context.fillStyle = "#ffffff";
+  context.fillRect(0, 0, canvas.width, canvas.height);
   context.drawImage(image, 0, 0, canvas.width, canvas.height);
 
-  const outputType = file.type === "image/png" ? "image/jpeg" : file.type;
-  const qualitySteps = [0.85, 0.75, 0.65, IMAGE_UPLOAD_MIN_QUALITY];
-
-  for (const quality of qualitySteps) {
-    const blob = await canvasToBlob(canvas, outputType, quality);
-    if (blob.size <= IMAGE_UPLOAD_TARGET_MAX_BYTES || quality === IMAGE_UPLOAD_MIN_QUALITY) {
-      const extension = outputType === "image/jpeg" ? "jpg" : file.name.split(".").pop() || "img";
-      const safeName = file.name.replace(/\.[^.]+$/, "") || "photo";
-      return new File([blob], `${safeName}-optimized.${extension}`, { type: outputType });
+  for (const quality of [0.85, 0.75, 0.65, 0.55]) {
+    const blob = await canvasToBlob(canvas, quality);
+    if (blob && blob.size <= IMAGE_TARGET_BYTES) {
+      const baseName = file.name.replace(/\.[^.]+$/, "") || "photo";
+      return new File([blob], `${baseName}.jpg`, { type: "image/jpeg" });
     }
   }
 
   return file;
 }
+
+/* ------------------------------- icons ------------------------------- */
+/* Lucide-style line icons, one size and stroke everywhere. */
+
+function Icon({ children, className = "h-[18px] w-[18px]" }: { children: ReactNode; className?: string }) {
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.5}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden
+      className={`shrink-0 ${className}`}
+    >
+      {children}
+    </svg>
+  );
+}
+
+const CameraIcon = () => (
+  <Icon>
+    <path d="M14.5 4h-5L7 7H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-3z" />
+    <circle cx="12" cy="13" r="3" />
+  </Icon>
+);
+
+const UploadIcon = () => (
+  <Icon>
+    <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+    <path d="m17 8-5-5-5 5" />
+    <path d="M12 3v12" />
+  </Icon>
+);
+
+const FileIcon = () => (
+  <Icon className="h-5 w-5">
+    <path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7z" />
+    <path d="M14 2v4a2 2 0 0 0 2 2h4" />
+    <path d="M10 13H8M16 17H8" />
+  </Icon>
+);
+
+const CopyIcon = () => (
+  <Icon className="h-4 w-4">
+    <rect width="14" height="14" x="8" y="8" rx="2" />
+    <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" />
+  </Icon>
+);
+
+const CheckIcon = () => (
+  <Icon className="h-4 w-4">
+    <path d="M20 6 9 17l-5-5" />
+  </Icon>
+);
+
+const AlertIcon = () => (
+  <Icon className="mt-0.5 h-4 w-4">
+    <circle cx="12" cy="12" r="10" />
+    <path d="M12 8v4M12 16h.01" />
+  </Icon>
+);
+
+const Spinner = () => (
+  <svg viewBox="0 0 24 24" aria-hidden className="h-4 w-4 shrink-0 animate-spin text-accent">
+    <circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" strokeOpacity="0.2" strokeWidth="2.5" />
+    <path d="M21 12a9 9 0 0 0-9-9" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" />
+  </svg>
+);
+
+/* ---------------------------- sub-components --------------------------- */
+
+const buttonBase =
+  "inline-flex h-11 items-center justify-center gap-2 rounded-[10px] px-4 text-sm font-medium transition-[background-color,border-color,color,transform] duration-150 ease-[cubic-bezier(0.22,1,0.36,1)] active:scale-[0.98] disabled:pointer-events-none disabled:opacity-45";
+const secondaryButton = `${buttonBase} border border-line-strong bg-card text-ink hover:bg-raised`;
+const quietButton = `${buttonBase} text-ink-2 hover:bg-raised hover:text-ink`;
+const primaryButton = `${buttonBase} bg-accent px-6 text-white shadow-[inset_0_1px_0_rgb(255_255_255/0.14)] hover:bg-accent-hover`;
+
+function LoadingLines() {
+  return (
+    <div className="space-y-3 pt-1" aria-hidden>
+      {["w-full", "w-11/12", "w-10/12", "w-7/12"].map((width) => (
+        <div key={width} className={`h-3 ${width} animate-pulse rounded-full bg-raised`} />
+      ))}
+    </div>
+  );
+}
+
+function CopyButton({
+  text,
+  label,
+  copiedLabel,
+}: {
+  text: string;
+  label: string;
+  copiedLabel: string;
+}) {
+  const [copied, setCopied] = useState(false);
+  const timeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(
+    () => () => {
+      if (timeoutRef.current) clearTimeout(timeoutRef.current);
+    },
+    []
+  );
+
+  if (!text) return null;
+
+  const handleCopy = async () => {
+    try {
+      await navigator.clipboard.writeText(text);
+    } catch {
+      const helper = document.createElement("textarea");
+      helper.value = text;
+      helper.setAttribute("readonly", "");
+      helper.style.position = "fixed";
+      helper.style.opacity = "0";
+      document.body.appendChild(helper);
+      helper.select();
+      document.execCommand("copy");
+      helper.remove();
+    }
+    setCopied(true);
+    if (timeoutRef.current) clearTimeout(timeoutRef.current);
+    timeoutRef.current = setTimeout(() => setCopied(false), 1800);
+  };
+
+  return (
+    <button
+      type="button"
+      onClick={handleCopy}
+      className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg px-2.5 text-[13px] text-ink-2 transition-colors duration-150 hover:bg-raised hover:text-ink"
+    >
+      {copied ? <CheckIcon /> : <CopyIcon />}
+      <span aria-live="polite">{copied ? copiedLabel : label}</span>
+    </button>
+  );
+}
+
+function ResultCard({
+  title,
+  hint,
+  isLoading,
+  copyText,
+  copyLabels,
+  className = "",
+  children,
+}: {
+  title: string;
+  hint: string;
+  isLoading: boolean;
+  copyText: string;
+  copyLabels: { copy: string; copied: string };
+  className?: string;
+  children: ReactNode;
+}) {
+  return (
+    <section
+      className={`flex flex-col rounded-2xl border border-line bg-card p-5 md:p-6 ${className}`}
+      aria-busy={isLoading}
+    >
+      <div className="mb-4 flex items-start justify-between gap-3">
+        <div className="min-w-0">
+          <h2 className="text-base font-semibold leading-6 text-ink">{title}</h2>
+          <p className="mt-0.5 text-[13px] leading-5 text-ink-3">{hint}</p>
+        </div>
+        {!isLoading && <CopyButton text={copyText} label={copyLabels.copy} copiedLabel={copyLabels.copied} />}
+      </div>
+      <div className="min-h-20 flex-1">{isLoading ? <LoadingLines /> : children}</div>
+    </section>
+  );
+}
+
+function ResultText({
+  text,
+  empty,
+  lang,
+  reading = false,
+}: {
+  text: string;
+  empty: string;
+  lang: UiLanguage;
+  reading?: boolean;
+}) {
+  const dir = lang === "ar" ? "rtl" : "ltr";
+
+  if (!text) {
+    return (
+      <p dir={dir} lang={lang} className="text-sm leading-6 text-ink-3">
+        {empty}
+      </p>
+    );
+  }
+
+  const arabicClass = reading
+    ? "font-[family-name:var(--font-reading)] text-[19px] leading-[2.05] md:text-xl"
+    : "text-[16px] leading-[1.9] md:text-[17px]";
+
+  return (
+    <p
+      dir={dir}
+      lang={lang}
+      className={`whitespace-pre-wrap break-words text-ink ${lang === "ar" ? arabicClass : "text-[15px] leading-7"}`}
+    >
+      {text}
+    </p>
+  );
+}
+
+/* -------------------------------- page -------------------------------- */
 
 const emptyResult: ResultData = {
   simple: "",
@@ -217,415 +491,471 @@ const emptyResult: ResultData = {
   keywords: [],
 };
 
-function LoadingLines({ arabic = false }: { arabic?: boolean }) {
-  return (
-    <div className={`space-y-3 ${arabic ? "text-left" : ""}`}>
-      <div className="h-4 w-full animate-pulse rounded-full bg-white/8" />
-      <div className="h-4 w-11/12 animate-pulse rounded-full bg-white/8" />
-      <div className="h-4 w-10/12 animate-pulse rounded-full bg-white/8" />
-      <div className="h-4 w-8/12 animate-pulse rounded-full bg-white/8" />
-    </div>
-  );
-}
+type Status = "idle" | "preparing" | "processing";
 
-export default function Dashboard() {
-  const [language, setLanguage] = useState<UiLanguage>("ar");
+export default function TranslatorPage() {
+  const { language, toggleLanguage } = useUiLanguage();
+  const t = uiText[language];
+
   const [input, setInput] = useState("");
-  const [selectedFile, setSelectedFile] = useState<File | null>(null);
-  const [selectedFileName, setSelectedFileName] = useState("");
-  const [selectedFileType, setSelectedFileType] = useState<
-    "image" | "pdf" | "word" | "powerpoint" | ""
-  >("");
-  const [isProcessing, setIsProcessing] = useState(false);
-  const [error, setError] = useState("");
+  const [file, setFile] = useState<{ file: File; kind: FileKind } | null>(null);
+  const [status, setStatus] = useState<Status>("idle");
+  const [errorCode, setErrorCode] = useState<ErrorCode | null>(null);
   const [result, setResult] = useState<ResultData>(emptyResult);
+  const [isDragging, setIsDragging] = useState(false);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const cameraInputRef = useRef<HTMLInputElement>(null);
-  const textTimeoutRef = useRef<NodeJS.Timeout | null>(null);
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const resultsRef = useRef<HTMLDivElement>(null);
+  const abortRef = useRef<AbortController | null>(null);
+  const dragDepthRef = useRef(0);
 
-  const t = uiText[language];
+  const isBusy = status !== "idle";
+  const trimmedInput = input.trim();
+  const tooLong = input.length > MAX_TEXT_CHARS;
+  const canSubmit = !isBusy && (file !== null || (trimmedInput.length > 0 && !tooLong));
 
-  const processText = async (textValue: string) => {
-    if (!textValue.trim()) return;
+  const hasResult = Boolean(
+    result.simple || result.arabicExplanation || result.arabicTranslation || result.keywords.length
+  );
 
-    setIsProcessing(true);
-    setError("");
+  useEffect(() => () => abortRef.current?.abort(), []);
 
-    try {
-      const formData = new FormData();
-      formData.append("text", textValue);
+  const runRequest = useCallback(async (formData: FormData) => {
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
 
-      const res = await callExplainApi(formData);
-
-      const data = await parseApiResponse<ResultData>(res);
-
-      setResult({
-        simple: data.simple || "",
-        arabicExplanation: data.arabicExplanation || "",
-        arabicTranslation: data.arabicTranslation || "",
-        keywords: Array.isArray(data.keywords) ? data.keywords : [],
-      });
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to process text.");
-    } finally {
-      setIsProcessing(false);
-    }
-  };
-
-  const processFile = async (file: File) => {
-    setIsProcessing(true);
-    setError("");
+    setStatus("processing");
+    setErrorCode(null);
+    setResult(emptyResult);
 
     try {
-      const formData = new FormData();
-      formData.append("file", file);
-
-      const res = await callExplainApi(formData);
-
-      const data = await parseApiResponse<ResultData>(res);
-
-      setResult({
-        simple: data.simple || "",
-        arabicExplanation: data.arabicExplanation || "",
-        arabicTranslation: data.arabicTranslation || "",
-        keywords: Array.isArray(data.keywords) ? data.keywords : [],
-      });
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to process file.");
-    } finally {
-      setIsProcessing(false);
-    }
-  };
-
-  const handleFileSelect = async (e: ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-
-    let uploadFile = file;
-
-    if (file.type.startsWith("image/")) {
+      let res: Response;
       try {
-        uploadFile = await prepareImageForUpload(file);
-      } catch {
-        uploadFile = file;
+        res = await fetch("/api/explain", { method: "POST", body: formData, signal: controller.signal });
+      } catch (err) {
+        if (controller.signal.aborted) return;
+        throw new ClientError("network", err instanceof Error ? err.message : undefined);
+      }
+
+      const data = await readApiResponse(res);
+      if (controller.signal.aborted) return;
+
+      setResult(data);
+
+      if (window.matchMedia("(max-width: 767px)").matches) {
+        requestAnimationFrame(() => resultsRef.current?.scrollIntoView({ behavior: "smooth", block: "start" }));
+      }
+    } catch (err) {
+      if (controller.signal.aborted) return;
+      setErrorCode(err instanceof ClientError ? err.code : "ai_failed");
+    } finally {
+      if (abortRef.current === controller) {
+        abortRef.current = null;
+        setStatus("idle");
       }
     }
+  }, []);
 
-    setSelectedFile(uploadFile);
-    setSelectedFileName(uploadFile.name);
-    setInput("");
-    setError("");
-    setResult(emptyResult);
+  const submitFile = useCallback(
+    (selected: { file: File; kind: FileKind }) => {
+      const formData = new FormData();
+      formData.append("file", selected.file);
+      void runRequest(formData);
+    },
+    [runRequest]
+  );
 
-    const lowerName = uploadFile.name.toLowerCase();
+  const submit = () => {
+    if (!canSubmit) return;
 
-    if (uploadFile.type.startsWith("image/")) {
-      setSelectedFileType("image");
-    } else if (uploadFile.type === "application/pdf" || lowerName.endsWith(".pdf")) {
-      setSelectedFileType("pdf");
-    } else if (
-      uploadFile.type.includes("word") ||
-      uploadFile.type.includes("officedocument.wordprocessingml") ||
-      lowerName.endsWith(".doc") ||
-      lowerName.endsWith(".docx")
-    ) {
-      setSelectedFileType("word");
-    } else {
-      setSelectedFileType("powerpoint");
-    }
-
-    void processFile(uploadFile);
-  };
-
-  const openFilePicker = () => {
-    fileInputRef.current?.click();
-  };
-
-  const openCameraPicker = () => {
-    cameraInputRef.current?.click();
-  };
-
-  const clearSelectedFile = () => {
-    setSelectedFile(null);
-    setSelectedFileName("");
-    setSelectedFileType("");
-    setError("");
-    setResult(emptyResult);
-
-    if (fileInputRef.current) fileInputRef.current.value = "";
-    if (cameraInputRef.current) cameraInputRef.current.value = "";
-  };
-
-  useEffect(() => {
-    if (selectedFile) return;
-
-    if (!input.trim()) {
-      setResult(emptyResult);
-      setError("");
+    if (file) {
+      submitFile(file);
       return;
     }
 
-    if (textTimeoutRef.current) {
-      clearTimeout(textTimeoutRef.current);
+    const formData = new FormData();
+    formData.append("text", trimmedInput);
+    void runRequest(formData);
+  };
+
+  const cancel = () => {
+    abortRef.current?.abort();
+    abortRef.current = null;
+    setStatus("idle");
+  };
+
+  const acceptFile = async (incoming: File | undefined) => {
+    if (!incoming || isBusy) return;
+
+    const kind = detectFileKind(incoming);
+    setResult(emptyResult);
+
+    if (kind === "legacy") {
+      setErrorCode("legacy_office");
+      return;
+    }
+    if (!kind) {
+      setErrorCode("unsupported_file");
+      return;
     }
 
-    textTimeoutRef.current = setTimeout(() => {
-      void processText(input);
-    }, 900);
+    setErrorCode(null);
+    let uploadFile = incoming;
 
-    return () => {
-      if (textTimeoutRef.current) {
-        clearTimeout(textTimeoutRef.current);
+    if (kind === "image") {
+      setStatus("preparing");
+      try {
+        uploadFile = await prepareImageForUpload(incoming);
+      } catch {
+        uploadFile = incoming;
       }
-    };
-  }, [input, selectedFile]);
+      setStatus("idle");
+    }
 
-  const hasResult =
-    result.simple ||
-    result.arabicExplanation ||
-    result.arabicTranslation ||
-    result.keywords.length > 0;
+    if (uploadFile.size > MAX_UPLOAD_BYTES) {
+      setErrorCode("too_large");
+      return;
+    }
+
+    const selected = { file: uploadFile, kind };
+    setFile(selected);
+    submitFile(selected);
+  };
+
+  const handleFileInput = (event: ChangeEvent<HTMLInputElement>) => {
+    const picked = event.target.files?.[0];
+    event.target.value = "";
+    void acceptFile(picked);
+  };
+
+  const clearAll = () => {
+    cancel();
+    setFile(null);
+    setInput("");
+    setErrorCode(null);
+    setResult(emptyResult);
+    requestAnimationFrame(() => textareaRef.current?.focus());
+  };
+
+  const handleKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (event.key === "Enter" && (event.ctrlKey || event.metaKey)) {
+      event.preventDefault();
+      submit();
+    }
+  };
+
+  const hasFiles = (event: DragEvent) => Array.from(event.dataTransfer.types).includes("Files");
+
+  const dropHandlers = {
+    onDragEnter: (event: DragEvent<HTMLDivElement>) => {
+      if (!hasFiles(event)) return;
+      event.preventDefault();
+      dragDepthRef.current += 1;
+      setIsDragging(true);
+    },
+    onDragOver: (event: DragEvent<HTMLDivElement>) => {
+      if (!hasFiles(event)) return;
+      event.preventDefault();
+      event.dataTransfer.dropEffect = "copy";
+    },
+    onDragLeave: () => {
+      dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+      if (dragDepthRef.current === 0) setIsDragging(false);
+    },
+    onDrop: (event: DragEvent<HTMLDivElement>) => {
+      if (!hasFiles(event)) return;
+      event.preventDefault();
+      dragDepthRef.current = 0;
+      setIsDragging(false);
+      void acceptFile(event.dataTransfer.files?.[0]);
+    },
+  };
+
+  const copyLabels = { copy: t.copy, copied: t.copied };
+  const isLoadingResults = status === "processing";
+  const canRetry =
+    (file !== null || trimmedInput.length > 0) &&
+    !tooLong &&
+    errorCode !== null &&
+    !["legacy_office", "unsupported_file", "too_large", "text_too_long"].includes(errorCode);
+
+  const allText = [
+    result.simple && `${uiText.en.simpleTitle}\n${result.simple}`,
+    result.arabicExplanation && `${uiText.ar.explanationTitle}\n${result.arabicExplanation}`,
+    result.arabicTranslation && `${uiText.ar.translationTitle}\n${result.arabicTranslation}`,
+    result.keywords.length > 0 &&
+      `${uiText.en.keywordsTitle}\n${result.keywords.map((k) => `${k.en} — ${k.ar}`).join("\n")}`,
+  ]
+    .filter(Boolean)
+    .join("\n\n");
 
   return (
-    <div
-      dir={language === "ar" ? "rtl" : "ltr"}
-      className="min-h-screen bg-[radial-gradient(circle_at_top,_rgba(30,41,59,0.35),_transparent_35%),linear-gradient(180deg,_#030711_0%,_#060b16_52%,_#0a1220_100%)] text-slate-100"
-    >
-      <div className="mx-auto flex min-h-screen max-w-7xl flex-col md:flex-row">
-        <aside className="sticky top-0 z-20 border-b border-slate-700/35 bg-[#060d1a]/90 backdrop-blur-xl md:h-screen md:w-64 md:border-b-0 md:border-r">
-          <div className="px-4 py-4 md:p-6">
-            <h1 className="text-lg font-semibold tracking-tight md:text-xl">{t.appName}</h1>
-            <p className="mt-1 text-sm text-slate-400">{t.support}</p>
-          </div>
+    <div className="min-h-dvh">
+      <SiteHeader language={language} onToggleLanguage={toggleLanguage} />
 
-          <nav className="flex gap-2 overflow-x-auto px-4 pb-4 text-sm [&::-webkit-scrollbar]:hidden md:flex-col md:px-6 md:pb-0">
-            <button className="shrink-0 rounded-2xl border border-slate-500/40 bg-slate-700/30 px-4 py-2.5 text-left text-slate-100 shadow-[0_8px_26px_rgba(15,23,42,0.28)]">
-              {t.translatorNav}
-            </button>
-            <a
-              href="/about"
-              className="shrink-0 rounded-2xl px-4 py-2.5 text-left text-slate-400 transition hover:bg-slate-800/60 hover:text-slate-100"
-            >
-              {t.aboutNav}
-            </a>
-            <button
-              type="button"
-              onClick={() => setLanguage((prev) => (prev === "en" ? "ar" : "en"))}
-              className="shrink-0 rounded-2xl border border-slate-600/40 bg-slate-800/55 px-4 py-2.5 text-left text-slate-200 transition hover:bg-slate-700/55"
-            >
-              {t.languageToggle}
-            </button>
-          </nav>
-        </aside>
+      <main className="mx-auto max-w-6xl px-4 pb-16 pt-10 sm:px-8 md:pt-16">
+        <div className="mb-8 max-w-2xl">
+          <h1 className="text-balance text-[32px] font-medium leading-[1.3] text-ink md:text-[44px]">
+            {t.heading}
+          </h1>
+          <p className="mt-3 text-pretty text-base leading-7 text-ink-2 md:text-[17px] md:leading-8">
+            {t.subHeading}
+          </p>
+        </div>
 
-        <main className="flex-1 p-3 pb-8 sm:p-4 md:p-8 lg:p-10">
-          <div className="mx-auto max-w-5xl space-y-4 md:space-y-6">
-            <section className="rounded-[28px] border border-slate-700/40 bg-slate-900/45 p-5 shadow-[0_18px_60px_rgba(0,0,0,0.38)] backdrop-blur-xl md:p-7">
-              <div className="mb-5">
-                <h2 className="text-2xl font-semibold tracking-tight md:text-4xl">{t.heading}</h2>
-                <p className="mt-2 max-w-2xl text-sm leading-6 text-slate-400 md:text-base">{t.subHeading}</p>
+        {/* ------------------------------ input ------------------------------ */}
+        <section aria-label={t.inputTitle} className="rounded-2xl border border-line bg-card p-3 sm:p-4">
+          <div
+            {...dropHandlers}
+            className={`relative rounded-[10px] border transition-colors duration-150 ${
+              isDragging ? "border-accent bg-accent-soft" : "border-line bg-paper/60"
+            }`}
+          >
+            {isDragging && (
+              <div className="pointer-events-none absolute inset-0 z-10 grid place-items-center rounded-[10px] bg-card/90">
+                <div className="flex items-center gap-2 text-sm font-medium text-accent">
+                  <UploadIcon />
+                  {t.dropHere}
+                </div>
               </div>
+            )}
 
-              <div className="rounded-[24px] border border-slate-700/45 bg-[#050a15]/70 p-3 sm:p-4">
-                <div className="mb-3 flex items-center justify-between">
-                  <div>
-                    <h3 className="text-sm font-medium text-slate-100 md:text-base">{t.inputTitle}</h3>
-                    <p className="text-xs text-slate-500 md:text-sm">{t.inputHint}</p>
+            {file ? (
+              <div className="flex min-h-[176px] items-center gap-3 p-4 md:min-h-[208px]">
+                <div className="flex w-full items-center gap-3 rounded-[10px] border border-line bg-card p-3">
+                  <div className="grid h-10 w-10 shrink-0 place-items-center rounded-lg bg-accent-soft text-accent">
+                    <FileIcon />
                   </div>
-
-                  <div className="rounded-full border border-slate-600/50 bg-slate-800/70 px-3 py-1 text-[11px] text-slate-300">
-                    {isProcessing ? t.statusProcessing : t.statusReady}
+                  <div className="min-w-0 flex-1">
+                    <p className="truncate text-sm font-medium text-ink">
+                      <bdi>{file.file.name}</bdi>
+                    </p>
+                    <p className="mt-0.5 text-[13px] text-ink-3">
+                      {t.fileTypes[file.kind]} · <bdi dir="ltr" className="tabular-nums">{formatBytes(file.file.size)}</bdi>
+                    </p>
                   </div>
-                </div>
-
-                <div className="mb-4 grid grid-cols-1 gap-3 sm:grid-cols-2">
-                  <button
-                    type="button"
-                    onClick={openCameraPicker}
-                    className="rounded-2xl border border-slate-500/40 bg-slate-700/35 px-4 py-3 text-sm font-medium text-slate-100 transition hover:bg-slate-600/40"
-                  >
-                    {t.takePhoto}
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={openFilePicker}
-                    className="rounded-2xl border border-slate-600/50 bg-slate-800/65 px-4 py-3 text-sm font-medium text-slate-100 transition hover:bg-slate-700/70"
-                  >
-                    {t.uploadFile}
+                  <button type="button" onClick={clearAll} className={`${quietButton} h-9 px-3`}>
+                    {t.remove}
                   </button>
                 </div>
-
-                <input
-                  ref={fileInputRef}
-                  type="file"
-                  accept=".pdf,.doc,.docx,.ppt,.pptx,image/*"
-                  onChange={handleFileSelect}
-                  className="hidden"
-                />
-
-                <input
-                  ref={cameraInputRef}
-                  type="file"
-                  accept="image/*"
-                  capture="environment"
-                  onChange={handleFileSelect}
-                  className="hidden"
-                />
-
-                {selectedFileName && (
-                  <div className="mb-4 flex items-center justify-between rounded-2xl border border-slate-700/50 bg-slate-800/55 px-4 py-3">
-                    <div className="min-w-0">
-                      <p className="truncate text-sm font-medium text-slate-100">{selectedFileName}</p>
-                      <p className="mt-1 text-xs text-slate-400 capitalize">
-                        {selectedFileType === "image" && t.fileTypeImage}
-                        {selectedFileType === "pdf" && t.fileTypePdf}
-                        {selectedFileType === "word" && t.fileTypeWord}
-                        {selectedFileType === "powerpoint" && t.fileTypePowerpoint}
-                      </p>
-                    </div>
-
-                    <button
-                      type="button"
-                      onClick={clearSelectedFile}
-                      className="ml-3 shrink-0 rounded-xl border border-slate-600/60 bg-slate-700/55 px-3 py-1.5 text-xs text-slate-300 transition hover:bg-slate-600/70 hover:text-slate-100"
-                    >
-                      {t.clear}
-                    </button>
-                  </div>
-                )}
-
+              </div>
+            ) : (
+              <div className="relative">
+                <label htmlFor="lecture-text" className="sr-only">
+                  {t.placeholder}
+                </label>
                 <textarea
+                  id="lecture-text"
+                  ref={textareaRef}
                   value={input}
-                  onChange={(e) => {
-                    setSelectedFile(null);
-                    setSelectedFileName("");
-                    setSelectedFileType("");
-                    setInput(e.target.value);
-                  }}
+                  onChange={(event) => setInput(event.target.value)}
+                  onKeyDown={handleKeyDown}
                   placeholder={t.placeholder}
-                  className="h-40 w-full resize-none rounded-[24px] border border-slate-700/55 bg-slate-950/75 px-4 py-4 text-sm text-slate-100 placeholder:text-slate-500 outline-none transition focus:border-slate-500/75 focus:bg-slate-950 md:h-48"
+                  dir="auto"
+                  disabled={isBusy}
+                  className="block h-44 w-full resize-y rounded-[10px] bg-transparent px-4 pb-8 pt-4 text-[15px] leading-7 text-ink outline-none placeholder:text-ink-3 focus-visible:outline-none disabled:opacity-60 md:h-52"
                 />
-
-                <div className="mt-4 flex flex-wrap gap-2">
-                  {t.chips.map((item) => (
-                    <span
-                      key={item}
-                      className="rounded-full border border-slate-700/60 bg-slate-800/60 px-3 py-1.5 text-xs text-slate-300"
-                    >
-                      {item}
-                    </span>
-                  ))}
-                </div>
-
-                {error && (
-                  <div className="mt-4 rounded-2xl border border-red-400/20 bg-red-400/10 px-4 py-3 text-sm text-red-200">
-                    {error}
-                  </div>
-                )}
-              </div>
-            </section>
-
-            <section className="grid gap-4 md:grid-cols-2 md:gap-6">
-              <div className="rounded-[28px] border border-slate-700/45 bg-slate-900/50 p-5 shadow-[0_14px_40px_rgba(0,0,0,0.34)] backdrop-blur-xl md:p-6">
-                <div className="mb-4 flex items-center justify-between gap-3">
-                  <div>
-                    <h3 className="text-base font-semibold md:text-lg">{t.simpleTitle}</h3>
-                    <p className="text-xs text-slate-500 md:text-sm">{t.simpleHint}</p>
-                  </div>
-                  {isProcessing && <div className="h-2.5 w-2.5 animate-pulse rounded-full bg-slate-300" />}
-                </div>
-
-                {isProcessing ? (
-                  <LoadingLines />
-                ) : (
-                  <p className="whitespace-pre-wrap text-sm leading-7 text-slate-300">{result.simple || t.simpleEmpty}</p>
-                )}
-              </div>
-
-              <div className="rounded-[28px] border border-slate-700/45 bg-slate-900/50 p-5 shadow-[0_14px_40px_rgba(0,0,0,0.34)] backdrop-blur-xl md:p-6">
-                <div className="mb-4 flex items-center justify-between gap-3">
-                  <div>
-                    <h3 className="text-base font-semibold md:text-lg">{t.explanationTitle}</h3>
-                    <p className="text-xs text-slate-500 md:text-sm">{t.explanationHint}</p>
-                  </div>
-                  {isProcessing && <div className="h-2.5 w-2.5 animate-pulse rounded-full bg-slate-300" />}
-                </div>
-
-                {isProcessing ? (
-                  <LoadingLines arabic />
-                ) : (
-                  <p
-                    dir="rtl"
-                    className={`${arabicUiFont.className} whitespace-pre-wrap text-right text-base leading-8 text-slate-200 md:text-lg`}
+                {input.length > 0 && (
+                  <span
+                    className={`pointer-events-none absolute bottom-3 end-4 text-xs tabular-nums ${
+                      tooLong ? "text-danger" : "text-ink-3"
+                    }`}
                   >
-                    {result.arabicExplanation || t.explanationEmpty}
-                  </p>
-                )}
-              </div>
-
-              <div className="rounded-[28px] border border-slate-700/45 bg-slate-900/50 p-5 shadow-[0_14px_40px_rgba(0,0,0,0.34)] backdrop-blur-xl md:p-6">
-                <div className="mb-4 flex items-center justify-between gap-3">
-                  <div>
-                    <h3 className="text-base font-semibold md:text-lg">{t.translationTitle}</h3>
-                    <p className="text-xs text-slate-500 md:text-sm">{t.translationHint}</p>
-                  </div>
-                  {isProcessing && <div className="h-2.5 w-2.5 animate-pulse rounded-full bg-slate-300" />}
-                </div>
-
-                {isProcessing ? (
-                  <LoadingLines arabic />
-                ) : (
-                  <p
-                    dir="rtl"
-                    className={`${arabicUiFont.className} whitespace-pre-wrap text-right text-base leading-8 text-slate-200 md:text-lg`}
-                  >
-                    {result.arabicTranslation || t.translationEmpty}
-                  </p>
-                )}
-              </div>
-
-              <div className="rounded-[28px] border border-slate-700/45 bg-slate-900/50 p-5 shadow-[0_14px_40px_rgba(0,0,0,0.34)] backdrop-blur-xl md:p-6">
-                <div className="mb-4 flex items-center justify-between gap-3">
-                  <div>
-                    <h3 className="text-base font-semibold md:text-lg">{t.keywordsTitle}</h3>
-                    <p className="text-xs text-slate-500 md:text-sm">{t.keywordsHint}</p>
-                  </div>
-                  {isProcessing && <div className="h-2.5 w-2.5 animate-pulse rounded-full bg-slate-300" />}
-                </div>
-
-                {isProcessing ? (
-                  <div className="flex flex-wrap gap-2">
-                    <div className="h-8 w-36 animate-pulse rounded-full bg-white/8" />
-                    <div className="h-8 w-44 animate-pulse rounded-full bg-white/8" />
-                    <div className="h-8 w-32 animate-pulse rounded-full bg-white/8" />
-                  </div>
-                ) : result.keywords.length > 0 ? (
-                  <div className="flex flex-wrap gap-2">
-                    {result.keywords.map((keyword, index) => (
-                      <span
-                        key={`${keyword.en}-${index}`}
-                        className="rounded-full border border-slate-500/45 bg-slate-700/45 px-3 py-1.5 text-xs text-slate-100"
-                      >
-                        {keyword.en} — {keyword.ar}
-                      </span>
-                    ))}
-                  </div>
-                ) : (
-                  <span className="rounded-full border border-slate-700/55 bg-slate-800/55 px-3 py-1.5 text-xs text-slate-300">
-                    {t.keywordsEmpty}
+                    {t.counter(input.length.toLocaleString("en-US"), MAX_TEXT_CHARS.toLocaleString("en-US"))}
                   </span>
                 )}
               </div>
-            </section>
-
-            {!isProcessing && !hasResult && !error && (
-              <div className="px-1 text-center text-sm text-slate-500">{t.startHint}</div>
             )}
           </div>
-        </main>
-      </div>
+
+          <div className="mt-3 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+            <div className="grid grid-cols-2 gap-2 sm:flex">
+              <button
+                type="button"
+                onClick={() => cameraInputRef.current?.click()}
+                disabled={isBusy}
+                className={secondaryButton}
+              >
+                <CameraIcon />
+                {t.takePhoto}
+              </button>
+              <button
+                type="button"
+                onClick={() => fileInputRef.current?.click()}
+                disabled={isBusy}
+                className={secondaryButton}
+              >
+                <UploadIcon />
+                {t.uploadFile}
+              </button>
+            </div>
+
+            <div className="flex items-center gap-2">
+              {isBusy ? (
+                <>
+                  <div className="flex h-11 flex-1 items-center gap-2 px-2 text-sm text-ink-2 sm:flex-none" role="status">
+                    <Spinner />
+                    <span>{status === "preparing" ? t.preparingImage : t.translating}</span>
+                  </div>
+                  {status === "processing" && (
+                    <button type="button" onClick={cancel} className={secondaryButton}>
+                      {t.cancel}
+                    </button>
+                  )}
+                </>
+              ) : (
+                <>
+                  {!file && (
+                    <kbd
+                      dir="ltr"
+                      className="hidden h-6 items-center rounded-[5px] border border-line-strong bg-paper px-1.5 font-sans text-xs text-ink-3 shadow-[inset_0_-1px_0_rgb(31_27_22/0.08)] lg:inline-flex"
+                    >
+                      {t.shortcut}
+                    </kbd>
+                  )}
+                  {(hasResult || file || input) && (
+                    <button type="button" onClick={clearAll} className={quietButton}>
+                      {t.newTranslation}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={submit}
+                    disabled={!canSubmit}
+                    className={`${primaryButton} flex-1 sm:flex-none`}
+                  >
+                    {file && (hasResult || errorCode) ? t.retry : t.translate}
+                  </button>
+                </>
+              )}
+            </div>
+          </div>
+
+          <p className="mt-3 px-1 text-[13px] leading-5 text-ink-3">{t.dropHint}</p>
+
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept=".pdf,.docx,.pptx,image/*,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document,application/vnd.openxmlformats-officedocument.presentationml.presentation"
+            onChange={handleFileInput}
+            className="hidden"
+            tabIndex={-1}
+          />
+          <input
+            ref={cameraInputRef}
+            type="file"
+            accept="image/*"
+            capture="environment"
+            onChange={handleFileInput}
+            className="hidden"
+            tabIndex={-1}
+          />
+
+          {errorCode && (
+            <div
+              role="alert"
+              className="mt-3 flex flex-col gap-3 rounded-[10px] border border-danger/20 bg-danger-soft px-4 py-3 text-sm leading-6 text-danger sm:flex-row sm:items-center sm:justify-between"
+            >
+              <span className="flex items-start gap-2">
+                <AlertIcon />
+                {t.errors[errorCode]}
+              </span>
+              {canRetry && (
+                <button
+                  type="button"
+                  onClick={submit}
+                  className="inline-flex h-8 shrink-0 items-center self-start rounded-lg border border-danger/25 bg-card px-3 text-[13px] font-medium text-danger transition-colors duration-150 hover:bg-danger-soft sm:self-auto"
+                >
+                  {t.retry}
+                </button>
+              )}
+            </div>
+          )}
+        </section>
+
+        {/* ----------------------------- results ----------------------------- */}
+        <div ref={resultsRef} className="scroll-mt-20 pt-8 md:pt-10">
+          <div aria-live="polite">
+            {(isLoadingResults || hasResult) && (
+              <div className="mb-4 flex min-h-8 items-center justify-between gap-3">
+                <p className="text-sm text-ink-2">
+                  {isLoadingResults ? (file ? t.readingFile : t.readingText) : ""}
+                </p>
+                {hasResult && !isLoadingResults && (
+                  <CopyButton text={allText} label={t.copyAll} copiedLabel={t.copied} />
+                )}
+              </div>
+            )}
+          </div>
+
+          <div key={hasResult ? "filled" : "empty"} className="grid gap-4 md:grid-cols-2 md:gap-5">
+            <ResultCard
+              title={t.simpleTitle}
+              hint={t.simpleHint}
+              isLoading={isLoadingResults}
+              copyText={result.simple}
+              copyLabels={copyLabels}
+              className={hasResult ? "rise-in" : ""}
+            >
+              <ResultText text={result.simple} empty={t.simpleEmpty} lang="en" />
+            </ResultCard>
+
+            <ResultCard
+              title={t.explanationTitle}
+              hint={t.explanationHint}
+              isLoading={isLoadingResults}
+              copyText={result.arabicExplanation}
+              copyLabels={copyLabels}
+              className={hasResult ? "rise-in [animation-delay:50ms]" : ""}
+            >
+              <ResultText text={result.arabicExplanation} empty={t.explanationEmpty} lang="ar" />
+            </ResultCard>
+
+            <ResultCard
+              title={t.translationTitle}
+              hint={t.translationHint}
+              isLoading={isLoadingResults}
+              copyText={result.arabicTranslation}
+              copyLabels={copyLabels}
+              className={`md:col-span-2 ${hasResult ? "rise-in [animation-delay:100ms]" : ""}`}
+            >
+              <ResultText text={result.arabicTranslation} empty={t.translationEmpty} lang="ar" reading />
+            </ResultCard>
+
+            <ResultCard
+              title={t.keywordsTitle}
+              hint={t.keywordsHint}
+              isLoading={isLoadingResults}
+              copyText={result.keywords.map((k) => `${k.en} — ${k.ar}`).join("\n")}
+              copyLabels={copyLabels}
+              className={`md:col-span-2 ${hasResult ? "rise-in [animation-delay:150ms]" : ""}`}
+            >
+              {result.keywords.length > 0 ? (
+                <dl className="grid gap-x-8 sm:grid-cols-2">
+                  {result.keywords.map((keyword, index) => (
+                    <div
+                      key={`${keyword.en}-${index}`}
+                      className="flex min-h-12 items-center justify-between gap-4 border-b border-line py-2"
+                    >
+                      <dt dir="ltr" lang="en" className="min-w-0 text-[15px] text-ink">
+                        {keyword.en}
+                      </dt>
+                      <dd dir="rtl" lang="ar" className="min-w-0 text-end text-[16px] text-ink">
+                        <span className="marker">{keyword.ar}</span>
+                      </dd>
+                    </div>
+                  ))}
+                </dl>
+              ) : (
+                <p className="text-sm leading-6 text-ink-3">{t.keywordsEmpty}</p>
+              )}
+            </ResultCard>
+          </div>
+        </div>
+      </main>
     </div>
   );
 }

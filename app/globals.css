@@ -1,31 +1,102 @@
 @import "tailwindcss";
 
-:root {
-  --background: #ffffff;
-  --foreground: #171717;
-}
-
+/*
+ * Paper-and-ink palette (warm light ramp) with one brand-blue accent.
+ * Design pass guided by unslop by Damir Sokolovsky (@heydamir), CC BY 4.0.
+ */
 @theme inline {
-  --color-background: var(--background);
-  --color-foreground: var(--foreground);
-  --font-sans: Arial, Helvetica, sans-serif;
-  --font-mono: "SFMono-Regular", Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
+  --font-sans: var(--font-plex-arabic), ui-sans-serif, system-ui, -apple-system, "Segoe UI", Arial, sans-serif;
+  --font-reading: var(--font-naskh), var(--font-plex-arabic), serif;
+
+  --color-paper: #f7f4ee;
+  --color-card: #fdfbf7;
+  --color-raised: #efe9df;
+  --color-ink: #1f1b16;
+  --color-ink-2: #5e554a;
+  --color-ink-3: #756c60;
+  --color-line: rgb(31 27 22 / 0.09);
+  --color-line-strong: rgb(31 27 22 / 0.16);
+  --color-accent: #0b67a6;
+  --color-accent-hover: #09588f;
+  --color-accent-soft: rgb(11 103 166 / 0.08);
+  --color-marker: #fbe38a;
+  --color-danger: #b42318;
+  --color-danger-soft: #fdf0ee;
+
+  --ease-out-soft: cubic-bezier(0.22, 1, 0.36, 1);
 }
 
-@media (prefers-color-scheme: dark) {
-  :root {
-    --background: #0a0a0a;
-    --foreground: #ededed;
-  }
+:root {
+  color-scheme: light;
+}
+
+html {
+  background: var(--color-paper);
+  -webkit-tap-highlight-color: transparent;
 }
 
 body {
-  background: var(--background);
-  color: var(--foreground);
-  font-family: Arial, Helvetica, sans-serif;
+  min-height: 100dvh;
+  background: var(--color-paper);
+  color: var(--color-ink);
+  font-family: var(--font-sans);
+  font-feature-settings: "kern";
 }
 
+/* Arabic letters join: never track them. */
+[lang="ar"],
+:lang(ar) {
+  letter-spacing: 0;
+}
 
-button {
+button:not(:disabled) {
   cursor: pointer;
+}
+
+:focus-visible {
+  outline: 2px solid var(--color-accent);
+  outline-offset: 2px;
+}
+
+::selection {
+  background: var(--color-marker);
+  color: var(--color-ink);
+}
+
+/* Signature detail: a highlighter stroke behind key terms. */
+.marker {
+  background-image: linear-gradient(
+    to bottom,
+    transparent 0 52%,
+    var(--color-marker) 52% 92%,
+    transparent 92%
+  );
+  -webkit-box-decoration-break: clone;
+  box-decoration-break: clone;
+  padding-inline: 2px;
+}
+
+@keyframes rise-in {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+.rise-in {
+  animation: rise-in 400ms var(--ease-out-soft) both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
 }

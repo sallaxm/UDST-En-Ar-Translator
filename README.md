@@ -1,53 +1,53 @@
-This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
+# Lecture Translator · مترجم المحاضرات
 
-## Getting Started
+A small Next.js app that helps Arabic-speaking students understand English lecture material.
+Upload a photo, screenshot, PDF, Word (`.docx`) or PowerPoint (`.pptx`) file, or paste text, and get:
 
-First, run the development server:
+- a simple English explanation
+- an explanation in Arabic
+- a full Arabic translation
+- the key academic terms with their Arabic meaning
+
+The interface is available in Arabic (default) and English. The choice is remembered between visits.
+
+## Getting started
 
 ```bash
+npm install
+cp .env.example .env.local   # then add your Gemini API key
 npm run dev
-# or
-yarn dev
-# or
-pnpm dev
-# or
-bun dev
 ```
 
-Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
+Open <http://localhost:3000>.
 
-You can start editing the page by modifying `app/page.tsx`. The page auto-updates as you edit the file.
+## Environment variables
 
-This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
+| Variable | Required | Default | Purpose |
+| --- | --- | --- | --- |
+| `GEMINI_API_KEY` (or `GOOGLE_API_KEY`) | yes | | Google AI Studio key used for all translations |
+| `GEMINI_MODEL` | no | `gemini-2.5-flash` | Gemini model name |
+| `API_RATE_LIMIT_MAX_REQUESTS` | no | `10` | Requests allowed per client per window |
+| `API_RATE_LIMIT_WINDOW_MS` | no | `60000` | Rate-limit window in milliseconds |
 
-## Learn More
+## How files are handled
 
-To learn more about Next.js, take a look at the following resources:
+- **Images and PDFs** are sent directly to Gemini, which reads them natively (including scanned PDFs).
+  Large phone photos are compressed in the browser before upload.
+- **Word and PowerPoint** files are unzipped on the server and their text is extracted
+  (document body, footnotes, and slides in order).
+- Old binary `.doc` / `.ppt` files are not supported; save them as `.docx`, `.pptx` or PDF.
+- Uploads are limited to 4 MB (Vercel's request body limit is 4.5 MB); pasted text to 30,000 characters.
 
-- [Next.js Documentation](https://nextjs.org/docs) - learn about Next.js features and API.
-- [Learn Next.js](https://nextjs.org/learn) - an interactive Next.js tutorial.
+The rate limiter in `/api/explain` is in-memory, so on serverless platforms it applies per instance.
 
-You can check out [the Next.js GitHub repository](https://github.com/vercel/next.js) - your feedback and contributions are welcome!
+## Scripts
 
-## Deploy on Vercel
+- `npm run dev` – development server
+- `npm run build` – production build
+- `npm run start` – serve the production build
+- `npm run lint` – ESLint
 
-The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
+## Credits
 
-Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
-
-## API rate limiting
-
-The `/api/explain` endpoint now includes an in-memory per-IP rate limiter to reduce abuse and protect your AI quota.
-
-You can configure it with environment variables:
-
-- `API_RATE_LIMIT_MAX_REQUESTS` (default: `10`)
-- `API_RATE_LIMIT_WINDOW_MS` (default: `60000`)
-
-Example `.env.local` values:
-
-```bash
-API_RATE_LIMIT_MAX_REQUESTS=10
-API_RATE_LIMIT_WINDOW_MS=60000
-```
-
+The visual design pass followed [unslop](https://github.com/heydamir/unslop) by Damir Sokolovsky
+([@heydamir](https://x.com/heydamir)), licensed CC BY 4.0.

@@ -1,5 +1,5 @@
 {
-  "name": "udst-notes-translatornpx",
+  "name": "udst-lecture-translator",
   "version": "0.1.0",
   "private": true,
   "scripts": {
@@ -9,13 +9,10 @@
     "lint": "eslint"
   },
   "dependencies": {
-    "@google/generative-ai": "^0.24.1",
+    "@vercel/analytics": "^2.0.1",
     "next": "16.1.6",
-    "openai": "^6.27.0",
     "react": "19.2.3",
-    "react-dom": "19.2.3",
-    "pdf-lib": "file:vendor/pdf-lib",
-    "@vercel/analytics": "file:vendor/vercel-analytics"
+    "react-dom": "19.2.3"
   },
   "devDependencies": {
     "@tailwindcss/postcss": "^4",
