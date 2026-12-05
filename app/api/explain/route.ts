@@ -5,7 +5,24 @@ export const runtime = "nodejs";
 export const maxDuration = 60;
 
 const apiKey = process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY;
-const modelName = process.env.GEMINI_MODEL || "gemini-2.5-flash";
+/**
+ * Models tried in order. All defaults are on the Gemini API free tier (an AI Studio key with no
+ * billing account attached is never charged). Free quotas are counted per model, so when one
+ * model's quota is used up, or a model is retired, the next one is tried.
+ * Override with GEMINI_MODELS="model-a,model-b" (or GEMINI_MODEL for a single preferred model).
+ */
+const DEFAULT_FREE_MODELS = ["gemini-flash-latest", "gemini-flash-lite-latest", "gemini-2.5-flash"];
+const modelChain = Array.from(
+  new Set(
+    [
+      ...(process.env.GEMINI_MODELS || "").split(","),
+      process.env.GEMINI_MODEL || "",
+      ...DEFAULT_FREE_MODELS,
+    ]
+      .map((name) => name.trim())
+      .filter(Boolean)
+  )
+);
 
 const MAX_TEXT_CHARS = 30_000;
 const MAX_FILE_BYTES = 4 * 1024 * 1024; // Vercel rejects request bodies above ~4.5 MB.
@@ -212,12 +229,27 @@ function enforceRateLimit(req: Request) {
   existing.count += 1;
 }
 
-async function generateWithGemini(parts: GeminiRequestPart[]): Promise<ExplainResult> {
-  ensureApiKey();
+type ModelAttempt =
+  | { ok: true; result: ExplainResult }
+  | { ok: false; retryNextModel: boolean; error: ApiError };
 
+async function callGeminiModel(
+  model: string,
+  parts: GeminiRequestPart[],
+  deadline: number
+): Promise<ModelAttempt> {
   const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
-    modelName
+    model
   )}:generateContent`;
+
+  const remaining = deadline - Date.now();
+  if (remaining < 5_000) {
+    return {
+      ok: false,
+      retryNextModel: false,
+      error: new ApiError("The AI took too long to respond. Try a shorter text or smaller file.", 504, "timeout"),
+    };
+  }
 
   let response: Response;
   try {
@@ -236,26 +268,52 @@ async function generateWithGemini(parts: GeminiRequestPart[]): Promise<ExplainRe
           responseSchema: RESPONSE_SCHEMA,
         },
       }),
-      signal: AbortSignal.timeout(AI_TIMEOUT_MS),
+      signal: AbortSignal.timeout(remaining),
     });
   } catch (error) {
     if (error instanceof Error && (error.name === "TimeoutError" || error.name === "AbortError")) {
-      throw new ApiError("The AI took too long to respond. Try a shorter text or smaller file.", 504, "timeout");
+      return {
+        ok: false,
+        retryNextModel: false,
+        error: new ApiError("The AI took too long to respond. Try a shorter text or smaller file.", 504, "timeout"),
+      };
     }
-    throw new ApiError("Could not reach the AI service. Please try again.", 502);
+    return {
+      ok: false,
+      retryNextModel: true,
+      error: new ApiError("Could not reach the AI service. Please try again.", 502),
+    };
   }
 
   const payload = await response.json().catch(() => null);
 
   if (!response.ok) {
-    console.error("Gemini error", response.status, payload?.error?.message);
-    if (response.status === 429) {
-      throw new ApiError("The AI service is busy right now. Please try again in a minute.", 429, "ai_busy");
+    const message: string = payload?.error?.message || "";
+    console.error(`Gemini error (${model})`, response.status, message);
+
+    if (response.status === 400 && /api key/i.test(message)) {
+      return {
+        ok: false,
+        retryNextModel: false,
+        error: new ApiError("The server's AI API key is invalid.", 503, "not_configured"),
+      };
     }
-    if (response.status === 400 && /api key/i.test(payload?.error?.message || "")) {
-      throw new ApiError("The server's AI API key is invalid.", 503, "not_configured");
-    }
-    throw new ApiError("The AI service could not process this request. Please try again.", 502);
+
+    // 429: this model's free quota is used up. 404: model retired or unknown. 5xx: model overloaded.
+    // In all three cases another free model may still work.
+    const retryNextModel = response.status === 429 || response.status === 404 || response.status >= 500;
+    return {
+      ok: false,
+      retryNextModel,
+      error:
+        response.status === 429
+          ? new ApiError(
+              "The free AI quota is used up for now. Please try again in a few minutes.",
+              429,
+              "ai_busy"
+            )
+          : new ApiError("The AI service could not process this request. Please try again.", 502),
+    };
   }
 
   const candidate = payload?.candidates?.[0];
@@ -267,12 +325,56 @@ async function generateWithGemini(parts: GeminiRequestPart[]): Promise<ExplainRe
 
   if (!text) {
     if (payload?.promptFeedback?.blockReason || candidate?.finishReason === "SAFETY") {
-      throw new ApiError("This content could not be processed.", 422, "blocked");
+      return {
+        ok: false,
+        retryNextModel: false,
+        error: new ApiError("This content could not be processed.", 422, "blocked"),
+      };
     }
-    throw new ApiError("The AI returned an empty response. Please try again.", 502);
+    return {
+      ok: false,
+      retryNextModel: true,
+      error: new ApiError("The AI returned an empty response. Please try again.", 502),
+    };
   }
 
-  return normalizeResult(parseModelJson(text));
+  try {
+    return { ok: true, result: normalizeResult(parseModelJson(text)) };
+  } catch (error) {
+    return {
+      ok: false,
+      retryNextModel: true,
+      error: error instanceof ApiError ? error : new ApiError("The AI returned an unexpected response.", 502),
+    };
+  }
+}
+
+async function generateWithGemini(parts: GeminiRequestPart[]): Promise<ExplainResult> {
+  ensureApiKey();
+
+  const deadline = Date.now() + AI_TIMEOUT_MS;
+  let lastError: ApiError | null = null;
+  let sawQuotaError = false;
+
+  for (const model of modelChain) {
+    const attempt = await callGeminiModel(model, parts, deadline);
+    if (attempt.ok) return attempt.result;
+
+    lastError = attempt.error;
+    if (attempt.error.code === "ai_busy") sawQuotaError = true;
+    if (!attempt.retryNextModel) break;
+  }
+
+  // If any model reported its quota as used up, that is the most useful thing to tell the user.
+  if (sawQuotaError && lastError?.code !== "timeout") {
+    throw new ApiError(
+      "The free AI quota is used up for now. Please try again in a few minutes.",
+      429,
+      "ai_busy"
+    );
+  }
+
+  throw lastError ?? new ApiError("The AI service could not process this request. Please try again.", 502);
 }
 
 function analyzeText(text: string, source = "pasted text") {

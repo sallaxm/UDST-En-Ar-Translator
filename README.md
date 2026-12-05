@@ -24,10 +24,29 @@ Open <http://localhost:3000>.
 
 | Variable | Required | Default | Purpose |
 | --- | --- | --- | --- |
-| `GEMINI_API_KEY` (or `GOOGLE_API_KEY`) | yes | | Google AI Studio key used for all translations |
-| `GEMINI_MODEL` | no | `gemini-2.5-flash` | Gemini model name |
+| `GEMINI_API_KEY` (or `GOOGLE_API_KEY`) | yes | | Free Google AI Studio key used for all translations |
+| `GEMINI_MODELS` | no | `gemini-flash-latest,gemini-flash-lite-latest,gemini-2.5-flash` | Comma-separated models to try in order |
+| `GEMINI_MODEL` | no | | A single preferred model, tried first |
 | `API_RATE_LIMIT_MAX_REQUESTS` | no | `10` | Requests allowed per client per window |
 | `API_RATE_LIMIT_WINDOW_MS` | no | `60000` | Rate-limit window in milliseconds |
+
+## Free AI usage
+
+Translations use the **free tier of the Gemini API**, so the app costs nothing to run:
+
+1. Create a key at <https://aistudio.google.com/apikey> with a Google account.
+2. **Do not attach a billing account** to that Google Cloud project. Without billing the key stays on
+   the free tier and can never be charged; when a free limit is reached Gemini simply returns
+   "quota exceeded" (HTTP 429).
+3. Add the key to Vercel (or `.env.local`) as `GEMINI_API_KEY`.
+
+Free quotas are counted per model, so the server tries several free Flash models in order. When one
+model's quota is used up (or Google retires a model), the next one answers. If all are used up, users
+see a "free quota used up, try again in a few minutes" message. Daily quotas reset at midnight Pacific
+time. The default chain uses Google's `-latest` aliases so it keeps working as models are replaced;
+check the free models and limits for your project in AI Studio and set `GEMINI_MODELS` if needed.
+
+Note: on the free tier Google may use submitted content to improve its products. The About page says so.
 
 ## How files are handled
 

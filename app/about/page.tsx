@@ -17,7 +17,7 @@ const aboutText = {
     ],
     privacyTitle: "Privacy",
     privacyBody:
-      "Uploaded files and pasted text are sent to Google's Gemini AI service only to generate the explanation and translation. This site does not store your lecture materials or personal information.",
+      "Uploaded files and pasted text are sent to the free tier of Google's Gemini AI service to generate the explanation and translation. This site does not store your lecture materials or personal information, but on the free tier Google may use submitted content to improve its products.",
     privacyNote: "Do not upload sensitive or personal data.",
     termsTitle: "Terms and Conditions",
     termsList: [
@@ -45,7 +45,7 @@ const aboutText = {
     ],
     privacyTitle: "الخصوصية",
     privacyBody:
-      "تُرسل الملفات المرفوعة والنصوص الملصقة إلى خدمة Gemini للذكاء الاصطناعي من Google فقط لإنتاج الشرح والترجمة. لا يحفظ هذا الموقع مواد المحاضرات أو المعلومات الشخصية.",
+      "تُرسل الملفات المرفوعة والنصوص الملصقة إلى الخطة المجانية من خدمة Gemini للذكاء الاصطناعي من Google لإنتاج الشرح والترجمة. لا يحفظ هذا الموقع مواد المحاضرات أو المعلومات الشخصية، لكن قد تستخدم Google المحتوى المرسل عبر الخطة المجانية لتحسين خدماتها.",
     privacyNote: "يرجى عدم رفع بيانات حساسة أو شخصية.",
     termsTitle: "الشروط والأحكام",
     termsList: [
