@@ -1,5 +1,11 @@
 import { NextResponse } from "next/server";
 import { inflateRawSync } from "node:zlib";
+import {
+  extractPowerPointText,
+  extractWordText,
+  OfficeFileError,
+  type Inflate,
+} from "../../lib/officeText";
 
 export const runtime = "nodejs";
 export const maxDuration = 60;
@@ -25,6 +31,7 @@ const modelChain = Array.from(
 );
 
 const MAX_TEXT_CHARS = 30_000;
+const MAX_EXTRACTED_TEXT_CHARS = 100_000; // the browser already trims to about MAX_TEXT_CHARS
 const MAX_FILE_BYTES = 4 * 1024 * 1024; // Vercel rejects request bodies above ~4.5 MB.
 const MAX_UNZIPPED_ENTRY_BYTES = 25 * 1024 * 1024;
 const AI_TIMEOUT_MS = 55_000;
@@ -392,149 +399,22 @@ async function analyzeInlineFile(file: File, mimeType: string, description: stri
   ]);
 }
 
-/* ------------------------------------------------------------------ */
-/* Minimal ZIP reader for .docx / .pptx (uses the central directory). */
-/* ------------------------------------------------------------------ */
+/** Server-side DEFLATE for Office files, with a cap so a "zip bomb" cannot exhaust memory. */
+const inflateOnServer: Inflate = async (data) =>
+  inflateRawSync(data, { maxOutputLength: MAX_UNZIPPED_ENTRY_BYTES });
 
-function readZipEntries(archive: Buffer): Map<string, Buffer> {
-  const entries = new Map<string, Buffer>();
-  const EOCD_SIGNATURE = 0x06054b50;
-  const CENTRAL_SIGNATURE = 0x02014b50;
-  const LOCAL_SIGNATURE = 0x04034b50;
-
-  let eocd = -1;
-  const searchStart = Math.max(0, archive.length - 22 - 0xffff);
-  for (let i = archive.length - 22; i >= searchStart; i--) {
-    if (archive.readUInt32LE(i) === EOCD_SIGNATURE) {
-      eocd = i;
-      break;
+async function readOfficeText(file: File, kind: "word" | "powerpoint") {
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  try {
+    return kind === "word"
+      ? await extractWordText(bytes, inflateOnServer)
+      : await extractPowerPointText(bytes, inflateOnServer);
+  } catch (error) {
+    if (error instanceof OfficeFileError) {
+      throw new ApiError("This file appears to be damaged or is not a valid Office document.", 400, "no_text");
     }
+    throw error;
   }
-
-  if (eocd < 0) {
-    throw new ApiError("This file appears to be damaged or is not a valid Office document.", 400, "no_text");
-  }
-
-  const entryCount = archive.readUInt16LE(eocd + 10);
-  let pointer = archive.readUInt32LE(eocd + 16);
-
-  for (let i = 0; i < entryCount; i++) {
-    if (pointer + 46 > archive.length || archive.readUInt32LE(pointer) !== CENTRAL_SIGNATURE) break;
-
-    const method = archive.readUInt16LE(pointer + 10);
-    const compressedSize = archive.readUInt32LE(pointer + 20);
-    const nameLength = archive.readUInt16LE(pointer + 28);
-    const extraLength = archive.readUInt16LE(pointer + 30);
-    const commentLength = archive.readUInt16LE(pointer + 32);
-    const localOffset = archive.readUInt32LE(pointer + 42);
-    const name = archive.toString("utf8", pointer + 46, pointer + 46 + nameLength);
-
-    pointer += 46 + nameLength + extraLength + commentLength;
-
-    if (localOffset + 30 > archive.length || archive.readUInt32LE(localOffset) !== LOCAL_SIGNATURE) {
-      continue;
-    }
-
-    const localNameLength = archive.readUInt16LE(localOffset + 26);
-    const localExtraLength = archive.readUInt16LE(localOffset + 28);
-    const dataStart = localOffset + 30 + localNameLength + localExtraLength;
-    const dataEnd = dataStart + compressedSize;
-    if (dataEnd > archive.length) continue;
-
-    const raw = archive.subarray(dataStart, dataEnd);
-
-    try {
-      if (method === 0) {
-        entries.set(name, raw);
-      } else if (method === 8) {
-        entries.set(name, inflateRawSync(raw, { maxOutputLength: MAX_UNZIPPED_ENTRY_BYTES }));
-      }
-    } catch {
-      // Skip entries that cannot be decompressed.
-    }
-  }
-
-  return entries;
-}
-
-function decodeXmlEntities(value: string) {
-  return value.replace(/&(#x[0-9a-f]+|#\d+|amp|lt|gt|quot|apos);/gi, (match, entity: string) => {
-    const lower = entity.toLowerCase();
-    if (lower === "amp") return "&";
-    if (lower === "lt") return "<";
-    if (lower === "gt") return ">";
-    if (lower === "quot") return '"';
-    if (lower === "apos") return "'";
-    const code = lower.startsWith("#x")
-      ? Number.parseInt(lower.slice(2), 16)
-      : Number.parseInt(lower.slice(1), 10);
-    return Number.isFinite(code) && code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : match;
-  });
-}
-
-/** Extracts visible text from Office XML, keeping paragraph breaks. */
-function officeXmlToText(xml: string, textTag: "w:t" | "a:t", paragraphTag: "w:p" | "a:p") {
-  const tokenPattern = new RegExp(
-    `<${textTag}(?:\\s[^>]*)?>([\\s\\S]*?)</${textTag}>|</${paragraphTag}>|<w:tab\\s*/>|<(?:w|a):br\\s*/?>`,
-    "g"
-  );
-
-  let output = "";
-  for (const match of xml.matchAll(tokenPattern)) {
-    if (match[1] !== undefined) {
-      output += decodeXmlEntities(match[1]);
-    } else if (match[0].startsWith("</")) {
-      output += "\n";
-    } else if (match[0].includes("tab")) {
-      output += "\t";
-    } else {
-      output += "\n";
-    }
-  }
-
-  return output;
-}
-
-function cleanExtractedText(text: string) {
-  return text
-    .replace(/\u0000/g, "")
-    .replace(/[ \t]+\n/g, "\n")
-    .replace(/\n{3,}/g, "\n\n")
-    .trim();
-}
-
-function extractWordText(archive: Buffer) {
-  const entries = readZipEntries(archive);
-  const parts = ["word/document.xml", "word/footnotes.xml", "word/endnotes.xml"];
-
-  const text = parts
-    .map((name) => entries.get(name))
-    .filter((entry): entry is Buffer => Boolean(entry))
-    .map((entry) => officeXmlToText(entry.toString("utf8"), "w:t", "w:p"))
-    .join("\n");
-
-  return cleanExtractedText(text);
-}
-
-function extractPowerPointText(archive: Buffer) {
-  const entries = readZipEntries(archive);
-  const slideNumber = (name: string) => Number.parseInt(name.match(/(\d+)\.xml$/)?.[1] || "0", 10);
-
-  const slides = [...entries.keys()]
-    .filter((name) => /^ppt\/slides\/slide\d+\.xml$/i.test(name))
-    .sort((a, b) => slideNumber(a) - slideNumber(b));
-
-  const text = slides
-    .map((name, index) => {
-      const slideText = cleanExtractedText(
-        officeXmlToText((entries.get(name) as Buffer).toString("utf8"), "a:t", "a:p")
-      );
-      return slideText ? `--- Slide ${index + 1} ---\n${slideText}` : "";
-    })
-    .filter(Boolean)
-    .join("\n\n");
-
-  return cleanExtractedText(text);
 }
 
 function truncateForModel(text: string) {
@@ -598,13 +478,13 @@ async function handleFile(file: File) {
       return analyzeInlineFile(file, "application/pdf", "PDF document");
 
     case "word": {
-      const text = extractWordText(Buffer.from(await file.arrayBuffer()));
+      const text = await readOfficeText(file, "word");
       if (!text) throw new ApiError("No readable text was found in this Word document.", 400, "no_text");
       return analyzeText(truncateForModel(text), "Word document");
     }
 
     case "powerpoint": {
-      const text = extractPowerPointText(Buffer.from(await file.arrayBuffer()));
+      const text = await readOfficeText(file, "powerpoint");
       if (!text) {
         throw new ApiError(
           "No readable text was found in this PowerPoint. If the slides are images, export them as PDF and upload that instead.",
@@ -640,6 +520,17 @@ export async function POST(req: Request) {
 
     const text = formData.get("text");
     const file = formData.get("file");
+    const extractedText = formData.get("extractedText");
+    const sourceKind = formData.get("sourceKind");
+
+    // Text the browser already pulled out of a Word or PowerPoint file.
+    if (typeof extractedText === "string" && extractedText.trim()) {
+      if (extractedText.length > MAX_EXTRACTED_TEXT_CHARS) {
+        throw new ApiError("The document is too long.", 413, "text_too_long");
+      }
+      const source = sourceKind === "powerpoint" ? "PowerPoint slides" : "Word document";
+      return NextResponse.json(await analyzeText(truncateForModel(extractedText.trim()), source));
+    }
 
     if (typeof text === "string" && text.trim()) {
       if (text.length > MAX_TEXT_CHARS) {

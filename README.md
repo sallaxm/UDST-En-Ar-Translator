@@ -52,10 +52,15 @@ Note: on the free tier Google may use submitted content to improve its products.
 
 - **Images and PDFs** are sent directly to Gemini, which reads them natively (including scanned PDFs).
   Large phone photos are compressed in the browser before upload.
-- **Word and PowerPoint** files are unzipped on the server and their text is extracted
-  (document body, footnotes, and slides in order).
+- **Word and PowerPoint** files are read in the browser and only their text is sent
+  (document body, footnotes, and slides in order), so large files full of pictures work at any size.
+  Very long documents are trimmed to the first 30,000 characters. Browsers without
+  `DecompressionStream` upload the file instead and the server extracts the text.
 - Old binary `.doc` / `.ppt` files are not supported; save them as `.docx`, `.pptx` or PDF.
-- Uploads are limited to 4 MB (Vercel's request body limit is 4.5 MB); pasted text to 30,000 characters.
+- Photo and PDF uploads are limited to 4 MB (Vercel's request body limit is 4.5 MB); pasted text to 30,000 characters.
+- When a PDF or photo is too big, the page shows simple numbered steps and a button to the free
+  [iLovePDF compressor](https://www.ilovepdf.com/compress_pdf) (or [iLoveIMG](https://www.iloveimg.com/compress-image)
+  for photos), plus a button to upload the smaller file.
 
 The rate limiter in `/api/explain` is in-memory, so on serverless platforms it applies per instance.
 

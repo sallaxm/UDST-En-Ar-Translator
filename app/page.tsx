@@ -11,6 +11,7 @@ import {
   useState,
 } from "react";
 import { SiteHeader } from "./components/SiteHeader";
+import { extractPowerPointText, extractWordText, type Inflate } from "./lib/officeText";
 import { useUiLanguage, type UiLanguage } from "./components/useUiLanguage";
 
 type Keyword = {
@@ -26,6 +27,16 @@ type ResultData = {
 };
 
 type FileKind = "image" | "pdf" | "word" | "powerpoint";
+
+type SelectedFile = {
+  file: File;
+  kind: FileKind;
+  /** Text read in the browser from a Word or PowerPoint file; only this is sent. */
+  extractedText?: string;
+  truncated?: boolean;
+};
+
+type TooLargeInfo = { name: string; size: number; kind: FileKind };
 
 type ErrorCode =
   | "rate_limited"
@@ -56,7 +67,7 @@ const uiText = {
     takePhoto: "Take photo",
     uploadFile: "Upload file",
     dropHere: "Drop your file here",
-    dropHint: "Photos, PDF, Word (.docx) and PowerPoint (.pptx), up to 4 MB. You can also drop a file here",
+    dropHint: "Photos and PDFs up to 4 MB, Word (.docx) and PowerPoint (.pptx) of any size. You can also drop a file here",
     placeholder: "Paste lecture text here",
     translate: "Translate",
     translating: "Translating…",
@@ -65,7 +76,7 @@ const uiText = {
     retry: "Try again",
     shortcut: "Ctrl + Enter",
     counter: (count: string, max: string) => `${count} / ${max} characters`,
-    preparingImage: "Preparing image…",
+    preparingFile: "Reading your file…",
     readingFile: "Reading your file and translating. This can take up to a minute",
     readingText: "Translating your text",
     simpleTitle: "Simple English",
@@ -84,6 +95,32 @@ const uiText = {
     copied: "Copied",
     copyAll: "Copy all",
     newTranslation: "New translation",
+    longFileNote: "Long file: the first part is translated",
+    tooLarge: {
+      title: "This file is too big",
+      intro: "Photos and PDFs can be up to 4 MB. You can make it smaller for free in about a minute:",
+      steps: {
+        pdf: [
+          "Press “Make my PDF smaller”. A free website called iLovePDF opens in a new tab.",
+          "Press “Select PDF file” and choose your file, then press “Compress PDF”.",
+          "Press “Download compressed PDF”, come back to this tab and press “Upload the smaller file”.",
+        ],
+        image: [
+          "Press “Make my photo smaller”. A free website called iLoveIMG opens in a new tab.",
+          "Press “Select images” and choose your photo, then press “Compress IMAGES”.",
+          "Download the result, come back to this tab and press “Upload the smaller file”.",
+        ],
+        office: [
+          "Press “Turn it into a PDF”. A free website called iLovePDF opens in a new tab.",
+          "Choose your file there and follow the steps to make a PDF.",
+          "Download the PDF, come back to this tab and press “Upload the smaller file”.",
+        ],
+      },
+      action: { pdf: "Make my PDF smaller", image: "Make my photo smaller", office: "Turn it into a PDF" },
+      uploadAgain: "Upload the smaller file",
+      opensInNewTab: "opens in a new tab",
+      tip: "Only need a few pages? Use “Take photo” to photograph just those pages instead.",
+    },
     fileTypes: {
       image: "Image",
       pdf: "PDF document",
@@ -114,7 +151,7 @@ const uiText = {
     takePhoto: "التقاط صورة",
     uploadFile: "رفع ملف",
     dropHere: "أفلت الملف هنا",
-    dropHint: "صور وملفات PDF و Word و PowerPoint بحجم حتى 4 ميغابايت. يمكنك أيضًا سحب الملف وإفلاته هنا",
+    dropHint: "الصور وملفات PDF حتى 4 ميغابايت، وملفات Word و PowerPoint بأي حجم. يمكنك أيضًا سحب الملف وإفلاته هنا",
     placeholder: "الصق نص المحاضرة هنا",
     translate: "ترجم",
     translating: "جارٍ الترجمة…",
@@ -123,7 +160,7 @@ const uiText = {
     retry: "حاول مرة أخرى",
     shortcut: "Ctrl + Enter",
     counter: (count: string, max: string) => `${count} من ${max} حرف`,
-    preparingImage: "جارٍ تجهيز الصورة…",
+    preparingFile: "جارٍ قراءة الملف…",
     readingFile: "جارٍ قراءة الملف وترجمته. قد يستغرق ذلك حتى دقيقة",
     readingText: "جارٍ ترجمة النص",
     simpleTitle: "إنجليزية مبسطة",
@@ -142,6 +179,32 @@ const uiText = {
     copied: "تم النسخ",
     copyAll: "نسخ الكل",
     newTranslation: "ترجمة جديدة",
+    longFileNote: "ملف طويل: تُترجم أول أجزائه فقط",
+    tooLarge: {
+      title: "حجم هذا الملف كبير جدًا",
+      intro: "الحد الأقصى لحجم الصور وملفات PDF هو 4 ميغابايت. يمكنك تصغيره مجانًا في دقيقة تقريبًا:",
+      steps: {
+        pdf: [
+          "اضغط «تصغير ملف PDF». سيفتح موقع مجاني اسمه iLovePDF في نافذة جديدة.",
+          "اختر ملفك هناك، ثم اضغط زر الضغط لتصغيره.",
+          "نزّل الملف المصغّر، ثم ارجع إلى هذه الصفحة واضغط «رفع الملف المصغّر».",
+        ],
+        image: [
+          "اضغط «تصغير الصورة». سيفتح موقع مجاني اسمه iLoveIMG في نافذة جديدة.",
+          "اختر صورتك هناك، ثم اضغط زر الضغط لتصغيرها.",
+          "نزّل الصورة المصغّرة، ثم ارجع إلى هذه الصفحة واضغط «رفع الملف المصغّر».",
+        ],
+        office: [
+          "اضغط «تحويل إلى PDF». سيفتح موقع مجاني اسمه iLovePDF في نافذة جديدة.",
+          "اختر ملفك هناك واتبع الخطوات لتحويله إلى PDF.",
+          "نزّل ملف PDF، ثم ارجع إلى هذه الصفحة واضغط «رفع الملف المصغّر».",
+        ],
+      },
+      action: { pdf: "تصغير ملف PDF", image: "تصغير الصورة", office: "تحويل إلى PDF" },
+      uploadAgain: "رفع الملف المصغّر",
+      opensInNewTab: "يفتح في نافذة جديدة",
+      tip: "تحتاج صفحات قليلة فقط؟ استخدم «التقاط صورة» لتصوير هذه الصفحات بدلًا من ذلك.",
+    },
     fileTypes: {
       image: "صورة",
       pdf: "مستند PDF",
@@ -187,6 +250,24 @@ function detectFileKind(file: File): FileKind | "legacy" | null {
   if (type.includes("presentationml") || name.endsWith(".pptx")) return "powerpoint";
   if (name.endsWith(".doc") || name.endsWith(".ppt")) return "legacy";
   return null;
+}
+
+const inflateInBrowser: Inflate = async (data) => {
+  const stream = new Blob([data as BlobPart]).stream().pipeThrough(new DecompressionStream("deflate-raw"));
+  return new Uint8Array(await new Response(stream).arrayBuffer());
+};
+
+/** Reads a Word/PowerPoint file's text in the browser. Returns null if this browser cannot. */
+async function readOfficeTextInBrowser(file: File, kind: "word" | "powerpoint") {
+  if (typeof DecompressionStream === "undefined") return null;
+  try {
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    return kind === "word"
+      ? await extractWordText(bytes, inflateInBrowser)
+      : await extractPowerPointText(bytes, inflateInBrowser);
+  } catch {
+    return null;
+  }
 }
 
 function formatBytes(bytes: number) {
@@ -482,6 +563,75 @@ function ResultText({
   );
 }
 
+function tooLargeLink(kind: FileKind, language: UiLanguage) {
+  const pdfBase = language === "ar" ? "https://www.ilovepdf.com/ar" : "https://www.ilovepdf.com";
+  if (kind === "pdf") return `${pdfBase}/compress_pdf`;
+  if (kind === "image") return "https://www.iloveimg.com/compress-image";
+  return `${pdfBase}/${kind === "powerpoint" ? "powerpoint_to_pdf" : "word_to_pdf"}`;
+}
+
+const ExternalIcon = () => (
+  <Icon className="h-4 w-4 rtl:-scale-x-100">
+    <path d="M15 3h6v6M10 14 21 3M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6" />
+  </Icon>
+);
+
+/** Friendly, step-by-step help when a PDF or photo is over the upload limit. */
+function TooLargeHelp({
+  info,
+  language,
+  onUploadAgain,
+}: {
+  info: TooLargeInfo;
+  language: UiLanguage;
+  onUploadAgain: () => void;
+}) {
+  const t = uiText[language].tooLarge;
+  const group = info.kind === "pdf" ? "pdf" : info.kind === "image" ? "image" : "office";
+
+  return (
+    <div role="alert" className="mt-3 rounded-[10px] border border-line-strong bg-paper p-4 sm:p-5">
+      <p className="text-base font-semibold text-ink">
+        {t.title} <span className="font-normal text-ink-2">(<bdi dir="ltr">{formatBytes(info.size)}</bdi>)</span>
+      </p>
+      <p className="mt-1 text-sm leading-6 text-ink-2">{t.intro}</p>
+
+      <ol className="mt-4 space-y-3">
+        {t.steps[group].map((step, index) => (
+          <li key={step} className="flex gap-3 text-[15px] leading-7 text-ink">
+            <span
+              aria-hidden
+              className="mt-0.5 grid h-6 w-6 shrink-0 place-items-center rounded-full bg-accent-soft text-[13px] font-semibold text-accent-text"
+            >
+              {index + 1}
+            </span>
+            <span>{step}</span>
+          </li>
+        ))}
+      </ol>
+
+      <div className="mt-5 flex flex-col gap-2 sm:flex-row">
+        <a
+          href={tooLargeLink(info.kind, language)}
+          target="_blank"
+          rel="noopener noreferrer"
+          className={`${primaryButton} h-12 text-[15px]`}
+        >
+          {t.action[group]}
+          <ExternalIcon />
+          <span className="sr-only">({t.opensInNewTab})</span>
+        </a>
+        <button type="button" onClick={onUploadAgain} className={`${secondaryButton} h-12 text-[15px]`}>
+          <UploadIcon />
+          {t.uploadAgain}
+        </button>
+      </div>
+
+      {group === "pdf" && <p className="mt-4 text-[13px] leading-5 text-ink-3">{t.tip}</p>}
+    </div>
+  );
+}
+
 /* -------------------------------- page -------------------------------- */
 
 const emptyResult: ResultData = {
@@ -498,7 +648,8 @@ export default function TranslatorPage() {
   const t = uiText[language];
 
   const [input, setInput] = useState("");
-  const [file, setFile] = useState<{ file: File; kind: FileKind } | null>(null);
+  const [file, setFile] = useState<SelectedFile | null>(null);
+  const [tooLarge, setTooLarge] = useState<TooLargeInfo | null>(null);
   const [status, setStatus] = useState<Status>("idle");
   const [errorCode, setErrorCode] = useState<ErrorCode | null>(null);
   const [result, setResult] = useState<ResultData>(emptyResult);
@@ -560,9 +711,14 @@ export default function TranslatorPage() {
   }, []);
 
   const submitFile = useCallback(
-    (selected: { file: File; kind: FileKind }) => {
+    (selected: SelectedFile) => {
       const formData = new FormData();
-      formData.append("file", selected.file);
+      if (selected.extractedText) {
+        formData.append("extractedText", selected.extractedText);
+        formData.append("sourceKind", selected.kind);
+      } else {
+        formData.append("file", selected.file);
+      }
       void runRequest(formData);
     },
     [runRequest]
@@ -592,6 +748,7 @@ export default function TranslatorPage() {
 
     const kind = detectFileKind(incoming);
     setResult(emptyResult);
+    setTooLarge(null);
 
     if (kind === "legacy") {
       setErrorCode("legacy_office");
@@ -603,24 +760,47 @@ export default function TranslatorPage() {
     }
 
     setErrorCode(null);
-    let uploadFile = incoming;
+    let selected: SelectedFile = { file: incoming, kind };
 
     if (kind === "image") {
       setStatus("preparing");
       try {
-        uploadFile = await prepareImageForUpload(incoming);
+        selected = { file: await prepareImageForUpload(incoming), kind };
       } catch {
-        uploadFile = incoming;
+        // Keep the original image.
       }
       setStatus("idle");
     }
 
-    if (uploadFile.size > MAX_UPLOAD_BYTES) {
+    if (kind === "word" || kind === "powerpoint") {
+      // Only the text is needed, so big files full of pictures still work.
+      setStatus("preparing");
+      const text = await readOfficeTextInBrowser(incoming, kind);
+      setStatus("idle");
+
+      if (text !== null) {
+        if (!text) {
+          setFile(null);
+          setErrorCode("no_text");
+          return;
+        }
+        const truncated = text.length > MAX_TEXT_CHARS;
+        selected = {
+          file: incoming,
+          kind,
+          extractedText: truncated ? text.slice(0, MAX_TEXT_CHARS) : text,
+          truncated,
+        };
+      }
+    }
+
+    if (!selected.extractedText && selected.file.size > MAX_UPLOAD_BYTES) {
+      setFile(null);
+      setTooLarge({ name: incoming.name, size: incoming.size, kind });
       setErrorCode("too_large");
       return;
     }
 
-    const selected = { file: uploadFile, kind };
     setFile(selected);
     submitFile(selected);
   };
@@ -634,6 +814,7 @@ export default function TranslatorPage() {
   const clearAll = () => {
     cancel();
     setFile(null);
+    setTooLarge(null);
     setInput("");
     setErrorCode(null);
     setResult(emptyResult);
@@ -735,6 +916,7 @@ export default function TranslatorPage() {
                     </p>
                     <p className="mt-0.5 text-[13px] text-ink-3">
                       {t.fileTypes[file.kind]} · <bdi dir="ltr" className="tabular-nums">{formatBytes(file.file.size)}</bdi>
+                      {file.truncated && <> · {t.longFileNote}</>}
                     </p>
                   </div>
                   <button type="button" onClick={clearAll} className={`${quietButton} h-9 px-3`}>
@@ -798,7 +980,7 @@ export default function TranslatorPage() {
                 <>
                   <div className="flex h-11 flex-1 items-center gap-2 px-2 text-sm text-ink-2 sm:flex-none" role="status">
                     <Spinner />
-                    <span>{status === "preparing" ? t.preparingImage : t.translating}</span>
+                    <span>{status === "preparing" ? t.preparingFile : t.translating}</span>
                   </div>
                   {status === "processing" && (
                     <button type="button" onClick={cancel} className={secondaryButton}>
@@ -821,14 +1003,16 @@ export default function TranslatorPage() {
                       {t.newTranslation}
                     </button>
                   )}
-                  <button
-                    type="button"
-                    onClick={submit}
-                    disabled={!canSubmit}
-                    className={`${primaryButton} flex-1 sm:flex-none`}
-                  >
-                    {file && (hasResult || errorCode) ? t.retry : t.translate}
-                  </button>
+                  {!(file && hasResult && !errorCode) && (
+                    <button
+                      type="button"
+                      onClick={submit}
+                      disabled={!canSubmit}
+                      className={`${primaryButton} flex-1 sm:flex-none`}
+                    >
+                      {file && errorCode ? t.retry : t.translate}
+                    </button>
+                  )}
                 </>
               )}
             </div>
@@ -854,7 +1038,15 @@ export default function TranslatorPage() {
             tabIndex={-1}
           />
 
-          {errorCode && (
+          {errorCode === "too_large" && tooLarge && (
+            <TooLargeHelp
+              info={tooLarge}
+              language={language}
+              onUploadAgain={() => fileInputRef.current?.click()}
+            />
+          )}
+
+          {errorCode && !(errorCode === "too_large" && tooLarge) && (
             <div
               role="alert"
               className="mt-3 flex flex-col gap-3 rounded-[10px] border border-danger/20 bg-danger-soft px-4 py-3 text-sm leading-6 text-danger sm:flex-row sm:items-center sm:justify-between"
