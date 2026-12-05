@@ -8,7 +8,8 @@ import {
 } from "../../lib/officeText";
 
 export const runtime = "nodejs";
-export const maxDuration = 60;
+// Vercel Fluid compute (the default for new projects) allows up to 300 s, even on Hobby.
+export const maxDuration = 120;
 
 const apiKey = process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY;
 /**
@@ -34,7 +35,8 @@ const MAX_TEXT_CHARS = 30_000;
 const MAX_EXTRACTED_TEXT_CHARS = 100_000; // the browser already trims to about MAX_TEXT_CHARS
 const MAX_FILE_BYTES = 4 * 1024 * 1024; // Vercel rejects request bodies above ~4.5 MB.
 const MAX_UNZIPPED_ENTRY_BYTES = 25 * 1024 * 1024;
-const AI_TIMEOUT_MS = 55_000;
+const AI_TIMEOUT_MS = 110_000; // keep below maxDuration
+const FIRST_CHUNK_TIMEOUT_MS = 25_000; // a model that has not started answering by then is skipped
 
 const RATE_LIMIT_MAX_REQUESTS = Number.parseInt(
   process.env.API_RATE_LIMIT_MAX_REQUESTS || "10",
@@ -240,27 +242,96 @@ type ModelAttempt =
   | { ok: true; result: ExplainResult }
   | { ok: false; retryNextModel: boolean; error: ApiError };
 
+/**
+ * Translation needs little reasoning, and long "thinking" is what made big files time out.
+ * Gemini 2.x takes a thinking budget, newer models a thinking level.
+ */
+function thinkingConfigFor(model: string) {
+  return /gemini-2\./.test(model) ? { thinkingBudget: 0 } : { thinkingLevel: "minimal" };
+}
+
+const timeoutError = () =>
+  new ApiError("The AI took too long to respond. Try a shorter text or smaller file.", 504, "timeout");
+
+/** Reads Gemini's server-sent events and joins the answer text (skipping thought summaries). */
+async function readGeminiStream(
+  body: ReadableStream<Uint8Array>,
+  onFirstChunk: () => void
+): Promise<{ text: string; blocked: boolean }> {
+  const reader = body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  let text = "";
+  let blocked = false;
+  let first = true;
+
+  const handleEvent = (data: string) => {
+    if (!data || data === "[DONE]") return;
+    let event: {
+      candidates?: Array<{ content?: { parts?: Array<{ text?: string; thought?: boolean }> }; finishReason?: string }>;
+      promptFeedback?: { blockReason?: string };
+    };
+    try {
+      event = JSON.parse(data);
+    } catch {
+      return;
+    }
+    if (event.promptFeedback?.blockReason) blocked = true;
+    const candidate = event.candidates?.[0];
+    if (candidate?.finishReason === "SAFETY") blocked = true;
+    for (const part of candidate?.content?.parts ?? []) {
+      if (!part.thought && part.text) text += part.text;
+    }
+  };
+
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    if (first) {
+      first = false;
+      onFirstChunk();
+    }
+    buffer += decoder.decode(value, { stream: true });
+    let newline: number;
+    while ((newline = buffer.indexOf("\n")) >= 0) {
+      const line = buffer.slice(0, newline).trim();
+      buffer = buffer.slice(newline + 1);
+      if (line.startsWith("data:")) handleEvent(line.slice(5).trim());
+    }
+  }
+  const rest = buffer.trim();
+  if (rest.startsWith("data:")) handleEvent(rest.slice(5).trim());
+
+  return { text: text.trim(), blocked };
+}
+
 async function callGeminiModel(
   model: string,
   parts: GeminiRequestPart[],
-  deadline: number
+  deadline: number,
+  withThinkingConfig = true
 ): Promise<ModelAttempt> {
   const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
     model
-  )}:generateContent`;
+  )}:streamGenerateContent?alt=sse`;
 
   const remaining = deadline - Date.now();
   if (remaining < 5_000) {
-    return {
-      ok: false,
-      retryNextModel: false,
-      error: new ApiError("The AI took too long to respond. Try a shorter text or smaller file.", 504, "timeout"),
-    };
+    return { ok: false, retryNextModel: false, error: timeoutError() };
   }
 
-  let response: Response;
+  // Abort when the overall time is up, or when the model has not started answering in time
+  // (an overloaded model often just hangs), so another model can still be tried.
+  const controller = new AbortController();
+  let stalled = false;
+  const overallTimer = setTimeout(() => controller.abort(), remaining);
+  const firstChunkTimer = setTimeout(() => {
+    stalled = true;
+    controller.abort();
+  }, Math.min(FIRST_CHUNK_TIMEOUT_MS, remaining));
+
   try {
-    response = await fetch(url, {
+    const response = await fetch(url, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
@@ -273,86 +344,92 @@ async function callGeminiModel(
           temperature: 0.3,
           responseMimeType: "application/json",
           responseSchema: RESPONSE_SCHEMA,
+          ...(withThinkingConfig ? { thinkingConfig: thinkingConfigFor(model) } : {}),
         },
       }),
-      signal: AbortSignal.timeout(remaining),
+      signal: controller.signal,
     });
-  } catch (error) {
-    if (error instanceof Error && (error.name === "TimeoutError" || error.name === "AbortError")) {
+
+    if (!response.ok || !response.body) {
+      clearTimeout(firstChunkTimer);
+      const payload = await response.json().catch(() => null);
+      const message: string = payload?.error?.message || "";
+      console.error(`Gemini error (${model})`, response.status, message);
+
+      if (response.status === 400 && /api key/i.test(message)) {
+        return {
+          ok: false,
+          retryNextModel: false,
+          error: new ApiError("The server's AI API key is invalid.", 503, "not_configured"),
+        };
+      }
+
+      // Some models reject a thinking setting they do not support: ask again without it.
+      if (response.status === 400 && withThinkingConfig && /think/i.test(message)) {
+        clearTimeout(overallTimer);
+        return callGeminiModel(model, parts, deadline, false);
+      }
+
+      // 429: this model's free quota is used up. 404: model retired or unknown. 5xx: overloaded.
+      // In all three cases another free model may still work.
+      const retryNextModel = response.status === 429 || response.status === 404 || response.status >= 500;
       return {
         ok: false,
-        retryNextModel: false,
-        error: new ApiError("The AI took too long to respond. Try a shorter text or smaller file.", 504, "timeout"),
+        retryNextModel,
+        error:
+          response.status === 429
+            ? new ApiError(
+                "The free AI quota is used up for now. Please try again in a few minutes.",
+                429,
+                "ai_busy"
+              )
+            : new ApiError("The AI service could not process this request. Please try again.", 502),
       };
     }
+
+    const { text, blocked } = await readGeminiStream(response.body, () => clearTimeout(firstChunkTimer));
+
+    if (!text) {
+      if (blocked) {
+        return {
+          ok: false,
+          retryNextModel: false,
+          error: new ApiError("This content could not be processed.", 422, "blocked"),
+        };
+      }
+      return {
+        ok: false,
+        retryNextModel: true,
+        error: new ApiError("The AI returned an empty response. Please try again.", 502),
+      };
+    }
+
+    try {
+      return { ok: true, result: normalizeResult(parseModelJson(text)) };
+    } catch (error) {
+      return {
+        ok: false,
+        retryNextModel: true,
+        error: error instanceof ApiError ? error : new ApiError("The AI returned an unexpected response.", 502),
+      };
+    }
+  } catch (error) {
+    if (controller.signal.aborted) {
+      if (stalled) {
+        console.error(`Gemini model ${model} did not start answering in time; trying the next one`);
+        return { ok: false, retryNextModel: true, error: timeoutError() };
+      }
+      return { ok: false, retryNextModel: false, error: timeoutError() };
+    }
+    console.error(`Gemini request failed (${model})`, error);
     return {
       ok: false,
       retryNextModel: true,
       error: new ApiError("Could not reach the AI service. Please try again.", 502),
     };
-  }
-
-  const payload = await response.json().catch(() => null);
-
-  if (!response.ok) {
-    const message: string = payload?.error?.message || "";
-    console.error(`Gemini error (${model})`, response.status, message);
-
-    if (response.status === 400 && /api key/i.test(message)) {
-      return {
-        ok: false,
-        retryNextModel: false,
-        error: new ApiError("The server's AI API key is invalid.", 503, "not_configured"),
-      };
-    }
-
-    // 429: this model's free quota is used up. 404: model retired or unknown. 5xx: model overloaded.
-    // In all three cases another free model may still work.
-    const retryNextModel = response.status === 429 || response.status === 404 || response.status >= 500;
-    return {
-      ok: false,
-      retryNextModel,
-      error:
-        response.status === 429
-          ? new ApiError(
-              "The free AI quota is used up for now. Please try again in a few minutes.",
-              429,
-              "ai_busy"
-            )
-          : new ApiError("The AI service could not process this request. Please try again.", 502),
-    };
-  }
-
-  const candidate = payload?.candidates?.[0];
-  const text = (candidate?.content?.parts as Array<{ text?: string; thought?: boolean }> | undefined)
-    ?.filter((part) => !part.thought && part.text)
-    .map((part) => part.text)
-    .join("")
-    .trim();
-
-  if (!text) {
-    if (payload?.promptFeedback?.blockReason || candidate?.finishReason === "SAFETY") {
-      return {
-        ok: false,
-        retryNextModel: false,
-        error: new ApiError("This content could not be processed.", 422, "blocked"),
-      };
-    }
-    return {
-      ok: false,
-      retryNextModel: true,
-      error: new ApiError("The AI returned an empty response. Please try again.", 502),
-    };
-  }
-
-  try {
-    return { ok: true, result: normalizeResult(parseModelJson(text)) };
-  } catch (error) {
-    return {
-      ok: false,
-      retryNextModel: true,
-      error: error instanceof ApiError ? error : new ApiError("The AI returned an unexpected response.", 502),
-    };
+  } finally {
+    clearTimeout(overallTimer);
+    clearTimeout(firstChunkTimer);
   }
 }
 
