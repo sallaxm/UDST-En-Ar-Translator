@@ -336,7 +336,7 @@ const AlertIcon = () => (
 );
 
 const Spinner = () => (
-  <svg viewBox="0 0 24 24" aria-hidden className="h-4 w-4 shrink-0 animate-spin text-accent">
+  <svg viewBox="0 0 24 24" aria-hidden className="h-4 w-4 shrink-0 animate-spin text-accent-text">
     <circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" strokeOpacity="0.2" strokeWidth="2.5" />
     <path d="M21 12a9 9 0 0 0-9-9" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" />
   </svg>
@@ -711,12 +711,12 @@ export default function TranslatorPage() {
           <div
             {...dropHandlers}
             className={`relative rounded-[10px] border transition-colors duration-150 ${
-              isDragging ? "border-accent bg-accent-soft" : "border-line bg-paper/60"
+              isDragging ? "border-accent-text bg-accent-soft" : "border-line bg-paper/60"
             }`}
           >
             {isDragging && (
               <div className="pointer-events-none absolute inset-0 z-10 grid place-items-center rounded-[10px] bg-card/90">
-                <div className="flex items-center gap-2 text-sm font-medium text-accent">
+                <div className="flex items-center gap-2 text-sm font-medium text-accent-text">
                   <UploadIcon />
                   {t.dropHere}
                 </div>
@@ -726,7 +726,7 @@ export default function TranslatorPage() {
             {file ? (
               <div className="flex min-h-[176px] items-center gap-3 p-4 md:min-h-[208px]">
                 <div className="flex w-full items-center gap-3 rounded-[10px] border border-line bg-card p-3">
-                  <div className="grid h-10 w-10 shrink-0 place-items-center rounded-lg bg-accent-soft text-accent">
+                  <div className="grid h-10 w-10 shrink-0 place-items-center rounded-lg bg-accent-soft text-accent-text">
                     <FileIcon />
                   </div>
                   <div className="min-w-0 flex-1">
@@ -811,7 +811,7 @@ export default function TranslatorPage() {
                   {!file && (
                     <kbd
                       dir="ltr"
-                      className="hidden h-6 items-center rounded-[5px] border border-line-strong bg-paper px-1.5 font-sans text-xs text-ink-3 shadow-[inset_0_-1px_0_rgb(31_27_22/0.08)] lg:inline-flex"
+                      className="hidden h-6 items-center rounded-[5px] border border-line-strong bg-paper px-1.5 font-sans text-xs text-ink-3 shadow-[inset_0_-1px_0_var(--line)] lg:inline-flex"
                     >
                       {t.shortcut}
                     </kbd>

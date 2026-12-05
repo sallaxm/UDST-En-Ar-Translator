@@ -8,7 +8,7 @@ Upload a photo, screenshot, PDF, Word (`.docx`) or PowerPoint (`.pptx`) file, or
 - a full Arabic translation
 - the key academic terms with their Arabic meaning
 
-The interface is available in Arabic (default) and English. The choice is remembered between visits.
+The interface is available in Arabic (default) and English, in light and dark mode. Dark mode follows the device setting until the user picks one with the header button. Both choices are remembered between visits.
 
 ## Getting started
 

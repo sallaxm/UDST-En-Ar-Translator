@@ -8,37 +8,96 @@
   --font-sans: var(--font-plex-arabic), ui-sans-serif, system-ui, -apple-system, "Segoe UI", Arial, sans-serif;
   --font-reading: var(--font-naskh), var(--font-plex-arabic), serif;
 
-  --color-paper: #f7f4ee;
-  --color-card: #fdfbf7;
-  --color-raised: #efe9df;
-  --color-ink: #1f1b16;
-  --color-ink-2: #5e554a;
-  --color-ink-3: #756c60;
-  --color-line: rgb(31 27 22 / 0.09);
-  --color-line-strong: rgb(31 27 22 / 0.16);
-  --color-accent: #0b67a6;
-  --color-accent-hover: #09588f;
-  --color-accent-soft: rgb(11 103 166 / 0.08);
-  --color-marker: #fbe38a;
-  --color-danger: #b42318;
-  --color-danger-soft: #fdf0ee;
+  --color-paper: var(--paper);
+  --color-card: var(--card);
+  --color-raised: var(--raised);
+  --color-ink: var(--ink);
+  --color-ink-2: var(--ink-2);
+  --color-ink-3: var(--ink-3);
+  --color-line: var(--line);
+  --color-line-strong: var(--line-strong);
+  --color-accent: var(--accent);
+  --color-accent-hover: var(--accent-hover);
+  --color-accent-text: var(--accent-text);
+  --color-accent-soft: var(--accent-soft);
+  --color-marker: var(--marker);
+  --color-danger: var(--danger);
+  --color-danger-soft: var(--danger-soft);
 
   --ease-out-soft: cubic-bezier(0.22, 1, 0.36, 1);
 }
 
+/* Light: paper and ink. */
 :root {
   color-scheme: light;
+  --paper: #f7f4ee;
+  --card: #fdfbf7;
+  --raised: #efe9df;
+  --ink: #1f1b16;
+  --ink-2: #5e554a;
+  --ink-3: #756c60;
+  --line: rgb(31 27 22 / 0.09);
+  --line-strong: rgb(31 27 22 / 0.16);
+  --accent: #0b67a6;
+  --accent-hover: #09588f;
+  --accent-text: #0b67a6;
+  --accent-soft: rgb(11 103 166 / 0.08);
+  --marker: #fbe38a;
+  --danger: #b42318;
+  --danger-soft: #fdf0ee;
+}
+
+/* Dark: a desk lamp at night. Same warm ramp, the accent lifted for contrast. */
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --paper: #161513;
+  --card: #1c1a18;
+  --raised: #262421;
+  --ink: #efe9de;
+  --ink-2: #aaa398;
+  --ink-3: #8f897f;
+  --line: rgb(239 233 222 / 0.08);
+  --line-strong: rgb(239 233 222 / 0.14);
+  --accent: #1a73b8;
+  --accent-hover: #1f80cc;
+  --accent-text: #6cb6ee;
+  --accent-soft: rgb(108 182 238 / 0.1);
+  --marker: rgb(234 179 8 / 0.3);
+  --danger: #f4877f;
+  --danger-soft: rgb(229 72 77 / 0.1);
+}
+
+/* Without JavaScript, follow the system setting. */
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme]) {
+    color-scheme: dark;
+    --paper: #161513;
+    --card: #1c1a18;
+    --raised: #262421;
+    --ink: #efe9de;
+    --ink-2: #aaa398;
+    --ink-3: #8f897f;
+    --line: rgb(239 233 222 / 0.08);
+    --line-strong: rgb(239 233 222 / 0.14);
+    --accent: #1a73b8;
+    --accent-hover: #1f80cc;
+    --accent-text: #6cb6ee;
+    --accent-soft: rgb(108 182 238 / 0.1);
+    --marker: rgb(234 179 8 / 0.3);
+    --danger: #f4877f;
+    --danger-soft: rgb(229 72 77 / 0.1);
+  }
 }
 
 html {
-  background: var(--color-paper);
+  background: var(--paper);
   -webkit-tap-highlight-color: transparent;
 }
 
 body {
   min-height: 100dvh;
-  background: var(--color-paper);
-  color: var(--color-ink);
+  background: var(--paper);
+  color: var(--ink);
   font-family: var(--font-sans);
   font-feature-settings: "kern";
 }
@@ -54,13 +113,13 @@ button:not(:disabled) {
 }
 
 :focus-visible {
-  outline: 2px solid var(--color-accent);
+  outline: 2px solid var(--accent-text);
   outline-offset: 2px;
 }
 
 ::selection {
-  background: var(--color-marker);
-  color: var(--color-ink);
+  background: var(--marker);
+  color: var(--ink);
 }
 
 /* Signature detail: a highlighter stroke behind key terms. */
@@ -68,7 +127,7 @@ button:not(:disabled) {
   background-image: linear-gradient(
     to bottom,
     transparent 0 52%,
-    var(--color-marker) 52% 92%,
+    var(--marker) 52% 92%,
     transparent 92%
   );
   -webkit-box-decoration-break: clone;
