@@ -282,11 +282,19 @@ type ModelAttempt<T> =
 
 /**
  * Translation needs little reasoning, and long "thinking" is what made big files time out.
- * Gemini 2.x takes a thinking budget, newer models a thinking level.
+ * Gemini 2.x takes a thinking budget, newer models a thinking level. Not every model accepts the
+ * lowest level, so these are tried in order (null: the model's default), and the first one a
+ * model accepts is remembered for later requests.
  */
-function thinkingConfigFor(model: string) {
-  return /gemini-2\./.test(model) ? { thinkingBudget: 0 } : { thinkingLevel: "minimal" };
+type ThinkingConfig = { thinkingBudget: number } | { thinkingLevel: string } | null;
+
+function thinkingOptionsFor(model: string): ThinkingConfig[] {
+  return /gemini-2\./.test(model)
+    ? [{ thinkingBudget: 0 }, null]
+    : [{ thinkingLevel: "minimal" }, { thinkingLevel: "low" }, null];
 }
+
+const acceptedThinkingStep = new Map<string, number>();
 
 const timeoutError = () =>
   new ApiError("The AI took too long to respond. Try a shorter text or smaller file.", 504, "timeout");
@@ -351,11 +359,13 @@ async function callGeminiModel<T>(
   model: string,
   parts: GeminiRequestPart[],
   deadline: number,
-  withThinkingConfig = true
+  thinkingStep = acceptedThinkingStep.get(model) ?? 0
 ): Promise<ModelAttempt<T>> {
   const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
     model
   )}:streamGenerateContent?alt=sse`;
+  const thinkingOptions = thinkingOptionsFor(model);
+  const thinkingConfig = thinkingOptions[Math.min(thinkingStep, thinkingOptions.length - 1)];
 
   const remaining = deadline - Date.now();
   if (remaining < 5_000) {
@@ -386,7 +396,7 @@ async function callGeminiModel<T>(
           temperature: 0.3,
           responseMimeType: "application/json",
           responseSchema: task.schema,
-          ...(withThinkingConfig ? { thinkingConfig: thinkingConfigFor(model) } : {}),
+          ...(thinkingConfig ? { thinkingConfig } : {}),
         },
       }),
       signal: controller.signal,
@@ -406,10 +416,11 @@ async function callGeminiModel<T>(
         };
       }
 
-      // Some models reject a thinking setting they do not support: ask again without it.
-      if (response.status === 400 && withThinkingConfig && /think/i.test(message)) {
+      // The model rejects this thinking setting: ask again with the next one.
+      if (response.status === 400 && /think/i.test(message) && thinkingStep + 1 < thinkingOptions.length) {
         clearTimeout(overallTimer);
-        return callGeminiModel(task, model, parts, deadline, false);
+        acceptedThinkingStep.set(model, thinkingStep + 1);
+        return callGeminiModel(task, model, parts, deadline, thinkingStep + 1);
       }
 
       // 429: this model's free quota is used up. 404: model retired or unknown. 5xx: overloaded.
@@ -582,11 +593,13 @@ async function callMistralModel<T>(
       const message = JSON.stringify(payload?.message ?? payload?.detail ?? payload?.error ?? "");
       console.error(`Mistral error (${model})`, response.status, message);
 
-      if (response.status === 401) {
+      // 401: wrong key. 402: the key's workspace has no plan yet (the free Experiment plan must be
+      // activated in the Mistral console). Other Mistral models would fail the same way.
+      if (response.status === 401 || response.status === 402) {
         return {
           ok: false,
           retryNextModel: false,
-          error: new ApiError("The server's Mistral API key is invalid.", 503, "not_configured"),
+          error: new ApiError("The server's Mistral API key cannot be used.", 503, "not_configured"),
         };
       }
 
