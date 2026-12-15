@@ -173,23 +173,57 @@ function ensureSomeApiKey() {
   }
 }
 
+/**
+ * JSON.parse rejects raw line breaks, tabs and other control characters inside strings, which
+ * models sometimes copy straight from slide text. Escape them; structure outside strings is kept.
+ */
+function escapeControlCharsInStrings(json: string) {
+  let out = "";
+  let inString = false;
+  let escaped = false;
+
+  for (const char of json) {
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (char === "\\") escaped = true;
+      else if (char === '"') inString = false;
+      else if (char < " ") {
+        out += char === "\n" ? "\\n" : char === "\t" ? "\\t" : char === "\r" ? "\\r" : " ";
+        continue;
+      }
+    } else if (char === '"') {
+      inString = true;
+    }
+    out += char;
+  }
+  return out;
+}
+
+/** Parses the model's JSON answer, tolerating code fences, extra text around it and raw control characters. */
 function parseModelJson(textOutput: string): unknown {
   const trimmed = textOutput.trim();
+  const candidates = [trimmed];
 
-  try {
-    return JSON.parse(trimmed);
-  } catch {
-    const fencedMatch = trimmed.match(/```(?:json)?\s*([\s\S]*?)\s*```/i);
-    if (fencedMatch?.[1]) {
+  const fenced = trimmed.match(/```(?:json)?\s*([\s\S]*?)\s*```/i)?.[1];
+  if (fenced) candidates.push(fenced.trim());
+
+  const start = trimmed.indexOf("{");
+  const end = trimmed.lastIndexOf("}");
+  if (start >= 0 && end > start) candidates.push(trimmed.slice(start, end + 1));
+
+  let lastError: unknown;
+  for (const candidate of candidates) {
+    for (const text of [candidate, escapeControlCharsInStrings(candidate)]) {
       try {
-        return JSON.parse(fencedMatch[1].trim());
-      } catch {
-        // fall through
+        return JSON.parse(text);
+      } catch (error) {
+        lastError = error;
       }
     }
-
-    throw new ApiError("The AI returned an unexpected response. Please try again.", 502);
   }
+
+  const reason = lastError instanceof Error ? lastError.message : "unknown";
+  throw new ApiError(`The AI returned an unexpected response (${reason}). Please try again.`, 502);
 }
 
 function normalizeResult(raw: unknown): ExplainResult {
@@ -306,12 +340,13 @@ const quotaError = () =>
 async function readGeminiStream(
   body: ReadableStream<Uint8Array>,
   onFirstChunk: () => void
-): Promise<{ text: string; blocked: boolean }> {
+): Promise<{ text: string; blocked: boolean; finishReason: string }> {
   const reader = body.getReader();
   const decoder = new TextDecoder();
   let buffer = "";
   let text = "";
   let blocked = false;
+  let finishReason = "";
   let first = true;
 
   const handleEvent = (data: string) => {
@@ -327,6 +362,7 @@ async function readGeminiStream(
     }
     if (event.promptFeedback?.blockReason) blocked = true;
     const candidate = event.candidates?.[0];
+    if (candidate?.finishReason) finishReason = candidate.finishReason;
     if (candidate?.finishReason === "SAFETY") blocked = true;
     for (const part of candidate?.content?.parts ?? []) {
       if (!part.thought && part.text) text += part.text;
@@ -351,7 +387,7 @@ async function readGeminiStream(
   const rest = buffer.trim();
   if (rest.startsWith("data:")) handleEvent(rest.slice(5).trim());
 
-  return { text: text.trim(), blocked };
+  return { text: text.trim(), blocked, finishReason };
 }
 
 async function callGeminiModel<T>(
@@ -436,7 +472,9 @@ async function callGeminiModel<T>(
       };
     }
 
-    const { text, blocked } = await readGeminiStream(response.body, () => clearTimeout(firstChunkTimer));
+    const { text, blocked, finishReason } = await readGeminiStream(response.body, () =>
+      clearTimeout(firstChunkTimer)
+    );
 
     if (!text) {
       if (blocked) {
@@ -456,6 +494,12 @@ async function callGeminiModel<T>(
     try {
       return { ok: true, result: task.parse(parseModelJson(text)) };
     } catch (error) {
+      // Log why, without the lecture content: e.g. MAX_TOKENS means the answer was cut off.
+      console.error(
+        `Gemini answer could not be read (${model}): finishReason=${finishReason || "none"},`,
+        `length=${text.length},`,
+        error instanceof Error ? error.message : error
+      );
       return {
         ok: false,
         retryNextModel: true,
