@@ -17,7 +17,7 @@ const aboutText = {
     ],
     privacyTitle: "Privacy",
     privacyBody:
-      "Uploaded files and pasted text are sent to the free tier of Google's Gemini AI service to generate the explanation and translation. This site does not store your lecture materials or personal information, but on the free tier Google may use submitted content to improve its products.",
+      "Uploaded files and pasted text are sent to the free tiers of the Groq and Google Gemini AI services to generate the explanation and translation. This site does not store your lecture materials or personal information, but on the free tier Google may use submitted content to improve its products.",
     privacyNote: "Do not upload sensitive or personal data.",
     termsTitle: "Terms and Conditions",
     termsList: [
@@ -45,7 +45,7 @@ const aboutText = {
     ],
     privacyTitle: "الخصوصية",
     privacyBody:
-      "تُرسل الملفات المرفوعة والنصوص الملصقة إلى الخطة المجانية من خدمة Gemini للذكاء الاصطناعي من Google لإنتاج الشرح والترجمة. لا يحفظ هذا الموقع مواد المحاضرات أو المعلومات الشخصية، لكن قد تستخدم Google المحتوى المرسل عبر الخطة المجانية لتحسين خدماتها.",
+      "تُرسل الملفات المرفوعة والنصوص الملصقة إلى الخطط المجانية من خدمتي Groq وGemini (من Google) للذكاء الاصطناعي لإنتاج الشرح والترجمة. لا يحفظ هذا الموقع مواد المحاضرات أو المعلومات الشخصية، لكن قد تستخدم Google المحتوى المرسل عبر الخطة المجانية لتحسين خدماتها.",
     privacyNote: "يرجى عدم رفع بيانات حساسة أو شخصية.",
     termsTitle: "الشروط والأحكام",
     termsList: [

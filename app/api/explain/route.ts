@@ -31,6 +31,23 @@ const modelChain = Array.from(
   )
 );
 
+const groqApiKey = process.env.GROQ_API_KEY;
+/**
+ * Second free provider: Groq (OpenAI-compatible API, free plan with no card needed). It only
+ * reads text, so it handles pasted text, Word and PowerPoint first, and is the backup for PDFs
+ * (using text pulled out of the PDF on the server) when Gemini is busy or out of quota.
+ * Override with GROQ_MODELS="model-a,model-b". Both defaults support strict JSON schemas.
+ */
+const DEFAULT_GROQ_MODELS = ["openai/gpt-oss-120b", "openai/gpt-oss-20b"];
+const groqModelChain = Array.from(
+  new Set(
+    [...(process.env.GROQ_MODELS || "").split(","), ...DEFAULT_GROQ_MODELS]
+      .map((name) => name.trim())
+      .filter(Boolean)
+  )
+);
+const GROQ_CALL_TIMEOUT_MS = 50_000; // Groq is fast; leave time for Gemini if it fails
+
 const MAX_TEXT_CHARS = 30_000;
 const MAX_EXTRACTED_TEXT_CHARS = 100_000; // the browser already trims to about MAX_TEXT_CHARS
 const MAX_FILE_BYTES = 4 * 1024 * 1024; // Vercel rejects request bodies above ~4.5 MB.
@@ -155,10 +172,10 @@ Produce:
 
 If the material has no readable lecture content, say so briefly in "simple" and "arabicExplanation", leave "arabicTranslation" empty and return an empty "keywords" list.`;
 
-function ensureApiKey() {
-  if (!apiKey) {
+function ensureSomeApiKey() {
+  if (!apiKey && !groqApiKey) {
     throw new ApiError(
-      "The translator is not configured yet (missing GEMINI_API_KEY on the server).",
+      "The translator is not configured yet (missing GEMINI_API_KEY or GROQ_API_KEY on the server).",
       503,
       "not_configured"
     );
@@ -262,7 +279,7 @@ function enforceRateLimit(req: Request) {
   existing.count += 1;
 }
 
-type GeminiTask<T> = {
+type AiTask<T> = {
   systemInstruction: string;
   schema: object;
   parse: (raw: unknown) => T;
@@ -336,7 +353,7 @@ async function readGeminiStream(
 }
 
 async function callGeminiModel<T>(
-  task: GeminiTask<T>,
+  task: AiTask<T>,
   model: string,
   parts: GeminiRequestPart[],
   deadline: number,
@@ -465,7 +482,7 @@ async function callGeminiModel<T>(
 }
 
 async function runGemini<T>(
-  task: GeminiTask<T>,
+  task: AiTask<T>,
   parts: GeminiRequestPart[],
   deadline: number
 ): Promise<T> {
@@ -493,13 +510,13 @@ async function runGemini<T>(
   throw lastError ?? new ApiError("The AI service could not process this request. Please try again.", 502);
 }
 
-const explainTask: GeminiTask<ExplainResult> = {
+const explainTask: AiTask<ExplainResult> = {
   systemInstruction: SYSTEM_INSTRUCTION,
   schema: RESPONSE_SCHEMA,
   parse: normalizeResult,
 };
 
-const translateTask: GeminiTask<string> = {
+const translateTask: AiTask<string> = {
   systemInstruction: TRANSLATION_INSTRUCTION,
   schema: TRANSLATION_SCHEMA,
   parse: (raw) => {
@@ -517,11 +534,204 @@ function isMostlyArabic(text: string) {
 
 const MIN_TIME_FOR_TRANSLATION_RETRY_MS = 15_000;
 
-async function generateWithGemini(parts: GeminiRequestPart[]): Promise<ExplainResult> {
-  ensureApiKey();
+/** Turns the Gemini-style schema into a standard JSON schema for Groq's strict mode. */
+function toJsonSchema(schema: unknown): unknown {
+  if (Array.isArray(schema)) return schema.map(toJsonSchema);
+  if (!schema || typeof schema !== "object") return schema;
+
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(schema)) {
+    if (key === "propertyOrdering") continue;
+    if (key === "type" && typeof value === "string") out.type = value.toLowerCase();
+    else if (key === "properties" && value && typeof value === "object") {
+      out.properties = Object.fromEntries(
+        Object.entries(value).map(([name, child]) => [name, toJsonSchema(child)])
+      );
+    } else out[key] = toJsonSchema(value);
+  }
+  if (out.type === "object") out.additionalProperties = false;
+  return out;
+}
+
+async function callGroqModel<T>(
+  task: AiTask<T>,
+  model: string,
+  text: string,
+  deadline: number,
+  withReasoningEffort = true
+): Promise<ModelAttempt<T>> {
+  const remaining = Math.min(deadline - Date.now(), GROQ_CALL_TIMEOUT_MS);
+  if (remaining < 5_000) {
+    return { ok: false, retryNextModel: false, error: timeoutError() };
+  }
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), remaining);
+
+  try {
+    const response = await fetch("https://api.groq.com/openai/v1/chat/completions", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${groqApiKey}`,
+      },
+      body: JSON.stringify({
+        model,
+        messages: [
+          { role: "system", content: task.systemInstruction },
+          { role: "user", content: text },
+        ],
+        temperature: 0.3,
+        max_completion_tokens: 16_384,
+        response_format: {
+          type: "json_schema",
+          json_schema: { name: "lecture_help", strict: true, schema: toJsonSchema(task.schema) },
+        },
+        ...(withReasoningEffort ? { reasoning_effort: "low" } : {}),
+      }),
+      signal: controller.signal,
+    });
+
+    const payload = await response.json().catch(() => null);
+
+    if (!response.ok) {
+      const message: string = payload?.error?.message || "";
+      console.error(`Groq error (${model})`, response.status, message);
+
+      if (response.status === 401) {
+        return {
+          ok: false,
+          retryNextModel: false,
+          error: new ApiError("The server's Groq API key is invalid.", 503, "not_configured"),
+        };
+      }
+
+      if (response.status === 400 && withReasoningEffort && /reasoning/i.test(message)) {
+        clearTimeout(timer);
+        return callGroqModel(task, model, text, deadline, false);
+      }
+
+      // 429: free limit reached. 413: request bigger than the free per-minute token limit.
+      if (response.status === 429 || response.status === 413) {
+        return {
+          ok: false,
+          retryNextModel: true,
+          error: new ApiError(
+            "The free AI quota is used up for now. Please try again in a few minutes.",
+            429,
+            "ai_busy"
+          ),
+        };
+      }
+
+      return {
+        ok: false,
+        retryNextModel: true,
+        error: new ApiError("The AI service could not process this request. Please try again.", 502),
+      };
+    }
+
+    const choice = payload?.choices?.[0];
+    const content: unknown = choice?.message?.content;
+    if (typeof content !== "string" || !content.trim() || choice?.finish_reason === "length") {
+      return {
+        ok: false,
+        retryNextModel: true,
+        error: new ApiError("The AI returned an incomplete response. Please try again.", 502),
+      };
+    }
+
+    try {
+      return { ok: true, result: task.parse(parseModelJson(content)) };
+    } catch (error) {
+      return {
+        ok: false,
+        retryNextModel: true,
+        error: error instanceof ApiError ? error : new ApiError("The AI returned an unexpected response.", 502),
+      };
+    }
+  } catch (error) {
+    if (controller.signal.aborted) {
+      console.error(`Groq model ${model} took too long`);
+      return { ok: false, retryNextModel: true, error: timeoutError() };
+    }
+    console.error(`Groq request failed (${model})`, error);
+    return {
+      ok: false,
+      retryNextModel: true,
+      error: new ApiError("Could not reach the AI service. Please try again.", 502),
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function runGroq<T>(task: AiTask<T>, text: string, deadline: number): Promise<T> {
+  let lastError: ApiError | null = null;
+  let sawQuotaError = false;
+
+  for (const model of groqModelChain) {
+    const attempt = await callGroqModel(task, model, text, deadline);
+    if (attempt.ok) return attempt.result;
+
+    lastError = attempt.error;
+    if (attempt.error.code === "ai_busy") sawQuotaError = true;
+    if (!attempt.retryNextModel) break;
+  }
+
+  if (sawQuotaError && lastError?.code !== "not_configured") {
+    throw new ApiError("The free AI quota is used up for now. Please try again in a few minutes.", 429, "ai_busy");
+  }
+  throw lastError ?? new ApiError("The AI service could not process this request. Please try again.", 502);
+}
+
+/**
+ * What the AI should read. Gemini can read images and PDFs directly; Groq needs plain text,
+ * which for PDFs is only pulled out (on the server) when Gemini cannot answer.
+ */
+type Material = {
+  parts: GeminiRequestPart[];
+  preferGroq: boolean;
+  getText: () => Promise<string | null>;
+};
+
+async function runTask<T>(task: AiTask<T>, material: Material, deadline: number): Promise<T> {
+  const providers = material.preferGroq ? (["groq", "gemini"] as const) : (["gemini", "groq"] as const);
+  const errors: ApiError[] = [];
+
+  for (const provider of providers) {
+    try {
+      if (provider === "gemini") {
+        if (!apiKey) continue;
+        return await runGemini(task, material.parts, deadline);
+      }
+
+      if (!groqApiKey) continue;
+      const text = await material.getText();
+      if (!text) continue;
+      return await runGroq(task, text, deadline);
+    } catch (error) {
+      if (!(error instanceof ApiError)) throw error;
+      if (error.code === "blocked") throw error;
+      console.error(`${provider} could not answer; trying the other provider if possible`, error.message);
+      errors.push(error);
+    }
+  }
+
+  // Prefer the most helpful message: quota first, then anything but a configuration problem.
+  throw (
+    errors.find((error) => error.code === "ai_busy") ??
+    errors.find((error) => error.code !== "not_configured") ??
+    errors[0] ??
+    new ApiError("The translator is not configured yet.", 503, "not_configured")
+  );
+}
+
+async function generate(material: Material): Promise<ExplainResult> {
+  ensureSomeApiKey();
 
   const deadline = Date.now() + AI_TIMEOUT_MS;
-  const result = await runGemini(explainTask, parts, deadline);
+  const result = await runTask(explainTask, material, deadline);
 
   // Models sometimes copy the English original into the translation field. Ask once more for
   // just the translation; if that fails, keep what we have rather than failing the request.
@@ -531,7 +741,7 @@ async function generateWithGemini(parts: GeminiRequestPart[]): Promise<ExplainRe
     deadline - Date.now() > MIN_TIME_FOR_TRANSLATION_RETRY_MS
   ) {
     try {
-      const translation = await runGemini(translateTask, parts, deadline);
+      const translation = await runTask(translateTask, material, deadline);
       if (translation && isMostlyArabic(translation)) {
         result.arabicTranslation = translation;
       }
@@ -543,19 +753,58 @@ async function generateWithGemini(parts: GeminiRequestPart[]): Promise<ExplainRe
   return result;
 }
 
+function materialPrompt(text: string, source: string) {
+  return `Lecture material (${source}):\n\n"""\n${text}\n"""`;
+}
+
 function analyzeText(text: string, source = "pasted text") {
-  return generateWithGemini([
-    { text: `Lecture material (${source}):\n\n"""\n${text}\n"""` },
-  ]);
+  const prompt = materialPrompt(text, source);
+  return generate({
+    parts: [{ text: prompt }],
+    preferGroq: true,
+    getText: async () => prompt,
+  });
+}
+
+/** Pulls the text layer out of a PDF (empty for scanned PDFs, which only Gemini can read). */
+async function extractPdfText(bytes: Uint8Array) {
+  try {
+    const { extractText, getDocumentProxy } = await import("unpdf");
+    const pdf = await getDocumentProxy(bytes);
+    const { text } = await extractText(pdf, { mergePages: false });
+    return text
+      .map((page, index) => (page.trim() ? `--- Page ${index + 1} ---\n${page.trim()}` : ""))
+      .filter(Boolean)
+      .join("\n\n");
+  } catch (error) {
+    console.error("Could not read the PDF's text", error);
+    return "";
+  }
 }
 
 async function analyzeInlineFile(file: File, mimeType: string, description: string) {
-  const base64 = Buffer.from(await file.arrayBuffer()).toString("base64");
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  const base64 = Buffer.from(bytes).toString("base64");
+  const isPdf = mimeType === "application/pdf";
 
-  return generateWithGemini([
-    { inline_data: { mime_type: mimeType, data: base64 } },
-    { text: `Read all the text in this ${description} and treat it as the lecture material.` },
-  ]);
+  let pdfText: Promise<string | null> | null = null;
+  const getText = async () => {
+    if (!isPdf) return null; // Groq cannot read images
+    // Copy the bytes: the PDF reader may take ownership of the buffer it is given.
+    pdfText ??= extractPdfText(bytes.slice()).then((text) =>
+      text.length >= 20 ? materialPrompt(truncateForModel(text), "PDF document") : null
+    );
+    return pdfText;
+  };
+
+  return generate({
+    parts: [
+      { inline_data: { mime_type: mimeType, data: base64 } },
+      { text: `Read all the text in this ${description} and treat it as the lecture material.` },
+    ],
+    preferGroq: false,
+    getText,
+  });
 }
 
 /** Server-side DEFLATE for Office files, with a cap so a "zip bomb" cannot exhaust memory. */
