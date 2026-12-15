@@ -11,57 +11,33 @@ export const runtime = "nodejs";
 // Vercel Fluid compute (the default for new projects) allows up to 300 s, even on Hobby.
 export const maxDuration = 120;
 
-const apiKey = process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY;
-/**
- * Models tried in order. All defaults are on the Gemini API free tier (an AI Studio key with no
- * billing account attached is never charged). Free quotas are counted per model, so when one
- * model's quota is used up, or a model is retired, the next one is tried.
- * Override with GEMINI_MODELS="model-a,model-b" (or GEMINI_MODEL for a single preferred model).
- */
-const DEFAULT_FREE_MODELS = ["gemini-flash-latest", "gemini-flash-lite-latest", "gemini-2.5-flash"];
-const modelChain = Array.from(
-  new Set(
-    [
-      ...(process.env.GEMINI_MODELS || "").split(","),
-      process.env.GEMINI_MODEL || "",
-      ...DEFAULT_FREE_MODELS,
-    ]
-      .map((name) => name.trim())
-      .filter(Boolean)
-  )
-);
-
-/**
- * Free text-only providers with OpenAI-compatible APIs: Groq and Cerebras (both have free plans
- * with no card needed, and both run gpt-oss with strict JSON schemas). Whichever have a key are
- * tried in this order. They handle pasted text, Word and PowerPoint first, and are the backup for
- * PDFs (using text pulled out of the PDF on the server) when Gemini is busy or out of quota.
- * Override models with GROQ_MODELS / CEREBRAS_MODELS="model-a,model-b".
- */
-type TextProvider = { name: string; url: string; key: string | undefined; models: string[] };
-
+/** Comma-separated models from an environment variable, followed by the defaults, without repeats. */
 function modelList(envValue: string | undefined, defaults: string[]) {
   return Array.from(
     new Set([...(envValue || "").split(","), ...defaults].map((name) => name.trim()).filter(Boolean))
   );
 }
 
-const textProviders: TextProvider[] = [
-  {
-    name: "Groq",
-    url: "https://api.groq.com/openai/v1/chat/completions",
-    key: process.env.GROQ_API_KEY,
-    models: modelList(process.env.GROQ_MODELS, ["openai/gpt-oss-120b", "openai/gpt-oss-20b"]),
-  },
-  {
-    name: "Cerebras",
-    url: "https://api.cerebras.ai/v1/chat/completions",
-    key: process.env.CEREBRAS_API_KEY,
-    models: modelList(process.env.CEREBRAS_MODELS, ["gpt-oss-120b"]),
-  },
-].filter((provider) => provider.key);
+/**
+ * Gemini (Google AI Studio). The free tier is never charged when the key's project has no billing
+ * account. Free quotas are counted per model, so when one model's quota is used up, or a model is
+ * retired, the next one is tried. Gemini reads photos and PDFs (also scanned ones) directly.
+ * Override with GEMINI_MODELS="model-a,model-b" (or GEMINI_MODEL for a single preferred model).
+ */
+const geminiKey = process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY;
+const geminiModels = modelList(
+  [process.env.GEMINI_MODELS, process.env.GEMINI_MODEL].filter(Boolean).join(","),
+  ["gemini-flash-latest", "gemini-flash-lite-latest", "gemini-2.5-flash"]
+);
 
-const TEXT_PROVIDER_TIMEOUT_MS = 45_000; // these are fast; leave time for Gemini if one fails
+/**
+ * Mistral (free "Experiment" plan: no card, phone verification only). It reads text only, so it
+ * answers pasted text, Word and PowerPoint first, and is Gemini's backup for PDFs, using text
+ * pulled out of the PDF on the server. Override with MISTRAL_MODELS="model-a,model-b".
+ */
+const mistralKey = process.env.MISTRAL_API_KEY;
+const mistralModels = modelList(process.env.MISTRAL_MODELS, ["mistral-medium-latest", "mistral-small-latest"]);
+const MISTRAL_CALL_TIMEOUT_MS = 45_000; // leave time for Gemini if Mistral fails
 
 const MAX_TEXT_CHARS = 30_000;
 const MAX_EXTRACTED_TEXT_CHARS = 100_000; // the browser already trims to about MAX_TEXT_CHARS
@@ -188,9 +164,9 @@ Produce:
 If the material has no readable lecture content, say so briefly in "simple" and "arabicExplanation", leave "arabicTranslation" empty and return an empty "keywords" list.`;
 
 function ensureSomeApiKey() {
-  if (!apiKey && textProviders.length === 0) {
+  if (!geminiKey && !mistralKey) {
     throw new ApiError(
-      "The translator is not configured yet (missing GEMINI_API_KEY, GROQ_API_KEY or CEREBRAS_API_KEY on the server).",
+      "The translator is not configured yet (missing GEMINI_API_KEY or MISTRAL_API_KEY on the server).",
       503,
       "not_configured"
     );
@@ -315,6 +291,9 @@ function thinkingConfigFor(model: string) {
 const timeoutError = () =>
   new ApiError("The AI took too long to respond. Try a shorter text or smaller file.", 504, "timeout");
 
+const quotaError = () =>
+  new ApiError("The free AI quota is used up for now. Please try again in a few minutes.", 429, "ai_busy");
+
 /** Reads Gemini's server-sent events and joins the answer text (skipping thought summaries). */
 async function readGeminiStream(
   body: ReadableStream<Uint8Array>,
@@ -398,7 +377,7 @@ async function callGeminiModel<T>(
       method: "POST",
       headers: {
         "Content-Type": "application/json",
-        "x-goog-api-key": apiKey as string,
+        "x-goog-api-key": geminiKey as string,
       },
       body: JSON.stringify({
         systemInstruction: { parts: [{ text: task.systemInstruction }] },
@@ -441,11 +420,7 @@ async function callGeminiModel<T>(
         retryNextModel,
         error:
           response.status === 429
-            ? new ApiError(
-                "The free AI quota is used up for now. Please try again in a few minutes.",
-                429,
-                "ai_busy"
-              )
+            ? quotaError()
             : new ApiError("The AI service could not process this request. Please try again.", 502),
       };
     }
@@ -496,32 +471,25 @@ async function callGeminiModel<T>(
   }
 }
 
-async function runGemini<T>(
-  task: AiTask<T>,
-  parts: GeminiRequestPart[],
-  deadline: number
+/** Tries each model in turn until one answers or an error makes trying more models pointless. */
+async function runModelChain<T>(
+  models: string[],
+  attempt: (model: string) => Promise<ModelAttempt<T>>
 ): Promise<T> {
   let lastError: ApiError | null = null;
   let sawQuotaError = false;
 
-  for (const model of modelChain) {
-    const attempt = await callGeminiModel(task, model, parts, deadline);
-    if (attempt.ok) return attempt.result;
+  for (const model of models) {
+    const result = await attempt(model);
+    if (result.ok) return result.result;
 
-    lastError = attempt.error;
-    if (attempt.error.code === "ai_busy") sawQuotaError = true;
-    if (!attempt.retryNextModel) break;
+    lastError = result.error;
+    if (result.error.code === "ai_busy") sawQuotaError = true;
+    if (!result.retryNextModel) break;
   }
 
   // If any model reported its quota as used up, that is the most useful thing to tell the user.
-  if (sawQuotaError && lastError?.code !== "timeout") {
-    throw new ApiError(
-      "The free AI quota is used up for now. Please try again in a few minutes.",
-      429,
-      "ai_busy"
-    );
-  }
-
+  if (sawQuotaError && lastError?.code !== "timeout") throw quotaError();
   throw lastError ?? new ApiError("The AI service could not process this request. Please try again.", 502);
 }
 
@@ -549,7 +517,7 @@ function isMostlyArabic(text: string) {
 
 const MIN_TIME_FOR_TRANSLATION_RETRY_MS = 15_000;
 
-/** Turns the Gemini-style schema into a standard JSON schema for strict mode on OpenAI-compatible APIs. */
+/** Turns the Gemini-style schema into a standard JSON schema for Mistral's strict mode. */
 function toJsonSchema(schema: unknown): unknown {
   if (Array.isArray(schema)) return schema.map(toJsonSchema);
   if (!schema || typeof schema !== "object") return schema;
@@ -568,15 +536,14 @@ function toJsonSchema(schema: unknown): unknown {
   return out;
 }
 
-async function callTextModel<T>(
-  provider: TextProvider,
+async function callMistralModel<T>(
   task: AiTask<T>,
   model: string,
   text: string,
   deadline: number,
-  withReasoningEffort = true
+  withSchema = true
 ): Promise<ModelAttempt<T>> {
-  const remaining = Math.min(deadline - Date.now(), TEXT_PROVIDER_TIMEOUT_MS);
+  const remaining = Math.min(deadline - Date.now(), MISTRAL_CALL_TIMEOUT_MS);
   if (remaining < 5_000) {
     return { ok: false, retryNextModel: false, error: timeoutError() };
   }
@@ -585,11 +552,11 @@ async function callTextModel<T>(
   const timer = setTimeout(() => controller.abort(), remaining);
 
   try {
-    const response = await fetch(provider.url, {
+    const response = await fetch("https://api.mistral.ai/v1/chat/completions", {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
-        Authorization: `Bearer ${provider.key}`,
+        Authorization: `Bearer ${mistralKey}`,
       },
       body: JSON.stringify({
         model,
@@ -598,12 +565,13 @@ async function callTextModel<T>(
           { role: "user", content: text },
         ],
         temperature: 0.3,
-        max_completion_tokens: 16_384,
-        response_format: {
-          type: "json_schema",
-          json_schema: { name: "lecture_help", strict: true, schema: toJsonSchema(task.schema) },
-        },
-        ...(withReasoningEffort ? { reasoning_effort: "low" } : {}),
+        max_tokens: 16_384,
+        response_format: withSchema
+          ? {
+              type: "json_schema",
+              json_schema: { name: "lecture_help", strict: true, schema: toJsonSchema(task.schema) },
+            }
+          : { type: "json_object" },
       }),
       signal: controller.signal,
     });
@@ -611,39 +579,31 @@ async function callTextModel<T>(
     const payload = await response.json().catch(() => null);
 
     if (!response.ok) {
-      const message: string = payload?.error?.message || "";
-      console.error(`${provider.name} error (${model})`, response.status, message);
+      const message = JSON.stringify(payload?.message ?? payload?.detail ?? payload?.error ?? "");
+      console.error(`Mistral error (${model})`, response.status, message);
 
       if (response.status === 401) {
         return {
           ok: false,
           retryNextModel: false,
-          error: new ApiError(`The server's ${provider.name} API key is invalid.`, 503, "not_configured"),
+          error: new ApiError("The server's Mistral API key is invalid.", 503, "not_configured"),
         };
       }
 
-      if ((response.status === 400 || response.status === 422) && withReasoningEffort && /reasoning/i.test(message)) {
+      // If a model refuses the strict schema, ask for plain JSON instead: the instructions
+      // already describe every field, and the answer is checked either way.
+      if ((response.status === 400 || response.status === 422) && withSchema) {
         clearTimeout(timer);
-        return callTextModel(provider, task, model, text, deadline, false);
-      }
-
-      // 429: free limit reached. 413: request bigger than the free per-minute token limit.
-      if (response.status === 429 || response.status === 413) {
-        return {
-          ok: false,
-          retryNextModel: true,
-          error: new ApiError(
-            "The free AI quota is used up for now. Please try again in a few minutes.",
-            429,
-            "ai_busy"
-          ),
-        };
+        return callMistralModel(task, model, text, deadline, false);
       }
 
       return {
         ok: false,
         retryNextModel: true,
-        error: new ApiError("The AI service could not process this request. Please try again.", 502),
+        error:
+          response.status === 429
+            ? quotaError()
+            : new ApiError("The AI service could not process this request. Please try again.", 502),
       };
     }
 
@@ -668,10 +628,10 @@ async function callTextModel<T>(
     }
   } catch (error) {
     if (controller.signal.aborted) {
-      console.error(`${provider.name} model ${model} took too long`);
+      console.error(`Mistral model ${model} took too long`);
       return { ok: false, retryNextModel: true, error: timeoutError() };
     }
-    console.error(`${provider.name} request failed (${model})`, error);
+    console.error(`Mistral request failed (${model})`, error);
     return {
       ok: false,
       retryNextModel: true,
@@ -682,53 +642,37 @@ async function callTextModel<T>(
   }
 }
 
-async function runTextProviders<T>(task: AiTask<T>, text: string, deadline: number): Promise<T> {
-  let lastError: ApiError | null = null;
-  let sawQuotaError = false;
-
-  for (const provider of textProviders) {
-    for (const model of provider.models) {
-      const attempt = await callTextModel(provider, task, model, text, deadline);
-      if (attempt.ok) return attempt.result;
-
-      lastError = attempt.error;
-      if (attempt.error.code === "ai_busy") sawQuotaError = true;
-      if (!attempt.retryNextModel) break; // bad key or no time: move on to the next provider
-    }
-    if (lastError?.code === "timeout" && deadline - Date.now() < 5_000) break;
-  }
-
-  if (sawQuotaError) {
-    throw new ApiError("The free AI quota is used up for now. Please try again in a few minutes.", 429, "ai_busy");
-  }
-  throw lastError ?? new ApiError("The AI service could not process this request. Please try again.", 502);
-}
-
 /**
- * What the AI should read. Gemini can read images and PDFs directly; the text providers need plain text,
+ * What the AI should read. Gemini reads images and PDFs directly; Mistral needs plain text,
  * which for PDFs is only pulled out (on the server) when Gemini cannot answer.
  */
 type Material = {
   parts: GeminiRequestPart[];
-  preferTextProviders: boolean;
+  mistralFirst: boolean;
   getText: () => Promise<string | null>;
 };
 
 async function runTask<T>(task: AiTask<T>, material: Material, deadline: number): Promise<T> {
-  const providers = material.preferTextProviders ? (["text", "gemini"] as const) : (["gemini", "text"] as const);
+  const providers = material.mistralFirst
+    ? (["mistral", "gemini"] as const)
+    : (["gemini", "mistral"] as const);
   const errors: ApiError[] = [];
 
   for (const provider of providers) {
     try {
       if (provider === "gemini") {
-        if (!apiKey) continue;
-        return await runGemini(task, material.parts, deadline);
+        if (!geminiKey) continue;
+        return await runModelChain(geminiModels, (model) =>
+          callGeminiModel(task, model, material.parts, deadline)
+        );
       }
 
-      if (textProviders.length === 0) continue;
+      if (!mistralKey) continue;
       const text = await material.getText();
       if (!text) continue;
-      return await runTextProviders(task, text, deadline);
+      return await runModelChain(mistralModels, (model) =>
+        callMistralModel(task, model, text, deadline)
+      );
     } catch (error) {
       if (!(error instanceof ApiError)) throw error;
       if (error.code === "blocked") throw error;
@@ -780,7 +724,7 @@ function analyzeText(text: string, source = "pasted text") {
   const prompt = materialPrompt(text, source);
   return generate({
     parts: [{ text: prompt }],
-    preferTextProviders: true,
+    mistralFirst: true,
     getText: async () => prompt,
   });
 }
@@ -808,7 +752,7 @@ async function analyzeInlineFile(file: File, mimeType: string, description: stri
 
   let pdfText: Promise<string | null> | null = null;
   const getText = async () => {
-    if (!isPdf) return null; // the text providers cannot read images
+    if (!isPdf) return null; // Mistral cannot read images
     // Copy the bytes: the PDF reader may take ownership of the buffer it is given.
     pdfText ??= extractPdfText(bytes.slice()).then((text) =>
       text.length >= 20 ? materialPrompt(truncateForModel(text), "PDF document") : null
@@ -821,7 +765,7 @@ async function analyzeInlineFile(file: File, mimeType: string, description: stri
       { inline_data: { mime_type: mimeType, data: base64 } },
       { text: `Read all the text in this ${description} and treat it as the lecture material.` },
     ],
-    preferTextProviders: false,
+    mistralFirst: false,
     getText,
   });
 }
